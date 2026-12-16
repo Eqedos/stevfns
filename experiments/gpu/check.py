@@ -19,7 +19,15 @@ from dispatch import SIZES, check, data
 from end_to_end import host_engine
 from fast_bounds import fast_bounds
 from forest import _certify, finish, topology
-from gpu import TiledPipeline, supports_fusion, tile_schedule, tile_width
+from gpu import (
+    FusedPipeline,
+    TiledPipeline,
+    pack_profiles,
+    steps,
+    supports_fusion,
+    tile_schedule,
+    tile_width,
+)
 from linked import ZONES, bounds, linked_costs, linked_matrices, profiles
 from ring import RingModel, plan_ring, solve_ring
 from screen import screen
@@ -202,19 +210,28 @@ def check_tiling():
     # Simulate a device that fits one full scenario per buffer. The final
     # lane order must remain plan-major with scenario, zone, hour nested.
     d, p = profiles(3, 17)
+    packed = pack_profiles(d, p, [5, 1, 3])
+    np.testing.assert_array_equal(packed[:3].ravel().view(np.uint32), [5, 1, 3, 0, 0, 0])
+    np.testing.assert_array_equal(packed[3:, 0], d.astype(np.float32).ravel())
+    np.testing.assert_array_equal(packed[3:, 1], p.astype(np.float32).ravel())
     pipeline = TiledPipeline((), 17, ZONES, 20)
+    for bad in ([], [6], [-1], [1.2], [[1]], range(7)):
+        with np.testing.assert_raises(ValueError):
+            steps(None, pipeline, d, p, (20,), linked=True, plans=bad)
     size = 17 * ZONES * len(SIZES) * 20
     device = SimpleNamespace(limits={"max-storage-buffer-binding-size": size})
 
-    def batch(device, demand, price):
+    def batch(device, demand, price, plans):
+        np.testing.assert_array_equal(plans, SIZES)
         assert demand.shape == (ZONES, 17)
         return np.broadcast_to(demand[..., None], (1, len(SIZES), ZONES, 17, 5))
 
-    with patch.object(TiledPipeline, "_batch", side_effect=batch) as calls:
-        states, links = pipeline.run(device, d, p)
-        assert calls.call_count == 3
-        np.testing.assert_array_equal(states[0, 2, ..., 0], d.astype(np.float32))
-        np.testing.assert_array_equal(links[0, 4], d.astype(np.float32))
+    for runner in (pipeline, FusedPipeline(None, 17, ZONES, 20)):
+        with patch.object(type(runner), "_batch", side_effect=batch) as calls:
+            states, links = runner.run(device, d, p)
+            assert calls.call_count == 3
+            np.testing.assert_array_equal(states[0, 2, ..., 0], d.astype(np.float32))
+            np.testing.assert_array_equal(links[0, 4], d.astype(np.float32))
     device.limits["max-storage-buffer-binding-size"] -= 1
     with np.testing.assert_raises(ValueError):
         pipeline.run(device, d, p)

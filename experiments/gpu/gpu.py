@@ -31,6 +31,18 @@ def supports_fusion(hours, zones):
     return 2 <= zones <= MAX_FUSED_ZONES and 1 <= hours <= tile_width(zones)
 
 
+def pack_profiles(demand, price, plans):
+    """Six u32 plan slots, then (demand, price) pairs in row-major order."""
+    packed = np.empty((3 + demand.size, 2), np.float32)
+    ids = packed[:3].view(np.uint32).ravel()
+    ids.fill(0)
+    ids[: len(plans)] = plans
+    data = packed[3:].reshape(*demand.shape, 2)
+    data[..., 0] = demand
+    data[..., 1] = price
+    return packed
+
+
 @dataclass(frozen=True)
 class LinkedPipeline:
     """Remember the ring dimensions compiled into the one-step shader."""
@@ -40,23 +52,47 @@ class LinkedPipeline:
     zones: int
 
 
+class _RingBatches:
+    def run(self, device, demand, price, plans=SIZES):
+        rows, hours = demand.shape
+        if not rows or hours != self.hours or rows % self.zones or demand.shape != price.shape:
+            raise ValueError("Expected matching profiles with complete rings of zones")
+        # Keep submissions small on a display adapter. Each scenario includes
+        # all requested plans, all zones and every hour in the horizon.
+        limit = device.limits["max-storage-buffer-binding-size"]
+        size = hours * self.zones * len(plans) * 20
+        if size > limit:
+            raise ValueError("A complete scenario exceeds the device's storage buffer limit")
+        count = max(1, min(limit, 16 * 1024**2) // size)
+        batch = (
+            min(count, device.limits.get("max-compute-workgroups-per-dimension", 65535))
+            * self.zones
+        )
+        if rows <= batch:
+            out = self._batch(device, demand, price, plans)
+        else:
+            out = np.empty((1, len(plans), rows, hours, 5), np.float32)
+            for start in range(0, rows, batch):
+                sl = slice(start, start + batch)
+                out[:, :, sl] = self._batch(device, demand[sl], price[sl], plans)
+        return out[..., :4], out[..., 4]
+
+
 @dataclass(frozen=True)
-class FusedPipeline:
+class FusedPipeline(_RingBatches):
     pipeline: wgpu.GPUComputePipeline
     hours: int
     zones: int
     iterations: int
 
-    def run(self, device, demand, price):
+    def _batch(self, device, demand, price, plans):
         rows, hours = demand.shape
-        if hours != self.hours or rows % self.zones or demand.shape != price.shape:
-            raise ValueError("Expected matching profiles with complete rings of zones")
-        packed = np.stack((demand, price), axis=-1, dtype=np.float32)
+        packed = pack_profiles(demand, price, plans)
         usage = wgpu.BufferUsage
         profiles = device.create_buffer_with_data(data=packed, usage=usage.STORAGE)
         # Five tightly packed scalars per lane, read back in one synchronization.
         result = device.create_buffer(
-            size=demand.size * len(SIZES) * 20, usage=usage.STORAGE | usage.COPY_SRC
+            size=demand.size * len(plans) * 20, usage=usage.STORAGE | usage.COPY_SRC
         )
         try:
             group = device.create_bind_group(
@@ -70,15 +106,14 @@ class FusedPipeline:
             compute = encoder.begin_compute_pass()
             compute.set_pipeline(self.pipeline)
             compute.set_bind_group(0, group)
-            compute.dispatch_workgroups(rows // self.zones, len(SIZES))
+            compute.dispatch_workgroups(rows // self.zones, len(plans))
             compute.end()
             device.queue.submit([encoder.finish()])
             raw = device.queue.read_buffer(result)
         finally:
             profiles.destroy()
             result.destroy()
-        out = np.frombuffer(raw, dtype=np.float32).reshape(1, len(SIZES), rows, hours, 5)
-        return out[..., :4], out[..., 4]
+        return np.frombuffer(raw, dtype=np.float32).reshape(1, len(plans), rows, hours, 5)
 
 
 def tile_schedule(hours, iterations, zones=8):
@@ -96,7 +131,7 @@ def tile_schedule(hours, iterations, zones=8):
 
 
 @dataclass(frozen=True)
-class TiledPipeline:
+class TiledPipeline(_RingBatches):
     """Run overlapping time tiles. Batch only independent scenarios."""
 
     passes: tuple[tuple[wgpu.GPUComputePipeline, int, int], ...]
@@ -104,29 +139,9 @@ class TiledPipeline:
     zones: int
     iterations: int
 
-    def run(self, device, demand, price):
+    def _batch(self, device, demand, price, plans):
         rows, hours = demand.shape
-        if not rows or hours != self.hours or rows % self.zones or demand.shape != price.shape:
-            raise ValueError("Expected matching profiles with complete rings of zones")
-        # Keep submissions small on a display adapter. Each scenario includes
-        # all plans, all zones and every hour in the horizon.
-        limit = device.limits["max-storage-buffer-binding-size"]
-        size = hours * self.zones * len(SIZES) * 20
-        if size > limit:
-            raise ValueError("A complete scenario exceeds the device's storage buffer limit")
-        batch = max(1, min(limit, 16 * 1024**2) // size) * self.zones
-        if rows <= batch:
-            out = self._batch(device, demand, price)
-        else:
-            out = np.empty((1, len(SIZES), rows, hours, 5), np.float32)
-            for start in range(0, rows, batch):
-                sl = slice(start, start + batch)
-                out[:, :, sl] = self._batch(device, demand[sl], price[sl])
-        return out[..., :4], out[..., 4]
-
-    def _batch(self, device, demand, price):
-        rows, hours = demand.shape
-        packed = np.stack((demand, price), axis=-1, dtype=np.float32)
+        packed = pack_profiles(demand, price, plans)
         usage = wgpu.BufferUsage
         with ExitStack() as cleanup:
             profiles = device.create_buffer_with_data(data=packed, usage=usage.STORAGE)
@@ -134,7 +149,7 @@ class TiledPipeline:
             states = []
             for _ in range(2):
                 buf = device.create_buffer(
-                    size=demand.size * len(SIZES) * 20,
+                    size=demand.size * len(plans) * 20,
                     usage=usage.STORAGE | usage.COPY_SRC | usage.COPY_DST,
                 )
                 cleanup.callback(buf.destroy)
@@ -158,12 +173,12 @@ class TiledPipeline:
                 compute.set_pipeline(pipeline)
                 for _ in range(count):
                     compute.set_bind_group(0, groups[current])
-                    compute.dispatch_workgroups(tiles, len(SIZES), rows // self.zones)
+                    compute.dispatch_workgroups(tiles, len(plans), rows // self.zones)
                     current = 1 - current
                 compute.end()
             device.queue.submit([encoder.finish()])
             raw = device.queue.read_buffer(states[current])
-        return np.frombuffer(raw, dtype=np.float32).reshape(1, len(SIZES), rows, hours, 5)
+        return np.frombuffer(raw, dtype=np.float32).reshape(1, len(plans), rows, hours, 5)
 
 
 def setup(hours, zones=1, adapter=None, *, fused_iterations=None, tiled_iterations=None):
@@ -219,12 +234,23 @@ def setup(hours, zones=1, adapter=None, *, fused_iterations=None, tiled_iteratio
     return device, pipeline
 
 
-def steps(device, pipeline, demand, price, checkpoints, linked=False):
+def steps(device, pipeline, demand, price, checkpoints, linked=False, plans=SIZES):
     """Start from zero. Allocate, transfer, dispatch and read back checkpoints."""
+    if plans is not SIZES:
+        plans = np.asarray(plans)
+        if (
+            not linked
+            or plans.ndim != 1
+            or not 1 <= len(plans) <= len(SIZES)
+            or plans.dtype.kind not in "iu"
+            or plans.min() < 0
+            or plans.max() >= len(SIZES)
+        ):
+            raise ValueError("Expected one to six valid linked plan indices")
     if isinstance(pipeline, (FusedPipeline, TiledPipeline)):
         if not linked or tuple(checkpoints) != (pipeline.iterations,):
             raise ValueError("A fused run needs its single compiled linked checkpoint")
-        return pipeline.run(device, demand, price)
+        return pipeline.run(device, demand, price, plans)
     if isinstance(pipeline, LinkedPipeline):
         if (
             not linked
@@ -235,11 +261,14 @@ def steps(device, pipeline, demand, price, checkpoints, linked=False):
             raise ValueError("Expected matching profiles with complete rings of zones")
         pipeline = pipeline.pipeline
     usage = wgpu.BufferUsage
-    packed = np.stack((demand, np.broadcast_to(price, demand.shape)), axis=-1).astype(
-        np.float32
-    )
+    if linked:
+        packed = pack_profiles(demand, price, plans)
+    else:
+        packed = np.stack((demand, np.broadcast_to(price, demand.shape)), axis=-1).astype(
+            np.float32
+        )
     profiles = device.create_buffer_with_data(data=packed, usage=usage.STORAGE)
-    lanes = demand.size * len(SIZES)
+    lanes = demand.size * len(plans)
     size = lanes * 16
     states = [
         device.create_buffer(size=size, usage=usage.STORAGE | usage.COPY_SRC | usage.COPY_DST)
@@ -288,12 +317,12 @@ def steps(device, pipeline, demand, price, checkpoints, linked=False):
     device.queue.submit([encoder.finish()])
     raw = device.queue.read_buffer(results)
     out = np.frombuffer(raw, dtype=np.float32).reshape(
-        len(checkpoints), len(SIZES), *demand.shape, 4
+        len(checkpoints), len(plans), *demand.shape, 4
     )
     flows = None
     if linked:
         flows = np.frombuffer(device.queue.read_buffer(link_results), dtype=np.float32).reshape(
-            len(checkpoints), len(SIZES), *demand.shape
+            len(checkpoints), len(plans), *demand.shape
         )
         for buf in [*links, link_results]:
             buf.destroy()
