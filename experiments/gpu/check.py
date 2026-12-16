@@ -42,6 +42,7 @@ def check_models():
     assert not supports_fusion(257, ZONES)
     assert not supports_fusion(256, ZONES + 1)
     assert not supports_fusion(168, 1)
+    assert not supports_fusion(168, 4)
     d, p = data(48, 2)
     exact = fixed_costs(d, p, SIZES)
     assert np.allclose(exact, inventory_dp(d, p, SIZES), rtol=0, atol=1e-6)

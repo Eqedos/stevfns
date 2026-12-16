@@ -16,9 +16,9 @@ CHECKS = (10, 30, 100, 200, 300)
 
 
 # WebGPU's default limits allow 256 invocations and 16 KiB of shared memory.
-# Two f32 arrays hold one value per zone and hour.
+# The shader packs eight zones in two vec4s. Prices and carry use 64 bytes/hour.
 def supports_fusion(hours, zones):
-    return zones > 1 and 1 <= hours <= 256 and 8 * hours * zones <= 16384
+    return zones == 8 and 1 <= hours <= 256
 
 
 @dataclass(frozen=True)
