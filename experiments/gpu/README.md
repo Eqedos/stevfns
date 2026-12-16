@@ -3,7 +3,8 @@
 This experiment compares two ways to screen six investment plans for an
 eight-zone energy network. One runs threaded CPU code with Numba. The other
 runs a WGSL compute shader with wgpu. Both use the same FP64 checks and CPU
-HiGHS solver to finish the remaining plans. These scripts are separate from
+network solver to finish the remaining plans, with a HiGHS fallback.
+These scripts are separate from
 the installable STEVFNs library.
 
 ## Run from the repository root
@@ -37,7 +38,9 @@ dispatch. Pass `--kernel step` to reproduce the original dispatch per
 iteration, which remains the default for longer horizons. The JSON records
 the selected kernel. The laptop reference files use the step kernel.
 `stress.py` compares the two kernels before checking the fused path
-against exhaustive dispatch.
+against exhaustive dispatch. The default `--finish forest` uses a dual
+simplex solver for this bounded network. Pass `--finish highs` to use
+the original LP refinement on both paths.
 
 An existing output file is preserved. Choose a fresh name for a rerun.
 If Vulkan is unavailable on Windows but the card appears under D3D12, try
@@ -70,7 +73,9 @@ objective discrepancy above `1e-6` fails the run.
   timing includes corresponding preparation and checks.
 - **Finish** includes building a shared sparse template, solving surviving
   plans by scenario in parallel and checking full-model feasibility and
-  the primal-dual gap. The CPU performs this step on both paths.
+  the primal-dual gap. The CPU performs this step on both paths. The
+  first call can include Numba compilation of the finish as well as
+  compilation of the CPU screen.
 - **Total** is measured directly. It excludes imports, device and pipeline
   setup, reference solves, compilation of the CPU kernel, network-to-array
   compilation and result table construction. Stage medians need not sum

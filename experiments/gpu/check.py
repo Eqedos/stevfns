@@ -6,9 +6,11 @@ import numpy as np
 from adapters import select
 from compare import cuts, fixed_costs
 from dispatch import SIZES, data
+from forest import finish, topology
 from gpu import supports_fusion
 from linked import ZONES, linked_costs, linked_matrices, profiles
 from screen import screen
+from split import split_trial
 from storage import inventory_dp
 
 
@@ -52,9 +54,39 @@ def check_models():
     assert abs(value - table.min()) < 1e-6
 
 
+def check_forest():
+    d, p = profiles(1, 24)
+    exact = linked_costs(d, p, SIZES)
+    problem = linked_matrices(d, p)
+    graph = topology(problem["A_eq"])
+    hint = np.zeros_like(problem["c"], dtype=np.float32)
+    for k in (0, 2, 3):
+        problem["bounds"][: d.size, 1] = k
+        value = finish(problem, graph, hint)
+        assert value is not None
+        assert abs(value - exact[k]) < 1e-6
+    assert finish(problem, graph, hint, limit=0) is None
+
+    # A completely uninformative screen retains every plan. The last
+    # plan exhausts the pivot budget and needs the verified LP fallback.
+    problem["bounds"][: d.size, 1] = 5
+    assert finish(problem, graph, hint) is None
+
+    def zeros(demand, price, iterations):
+        shape = (1, len(SIZES), *demand.shape)
+        return np.zeros((*shape, 4), np.float32), np.zeros(shape, np.float32)
+
+    for fee in (0.0, 3.9, (exact[3] - exact[4]) / 24):
+        k, value, _ = split_trial(None, None, d, p, engine=zeros, fee=fee)
+        costs = exact + fee * 24 * SIZES
+        assert abs(value - costs.min()) < 1e-6
+        assert abs(value - costs[k]) < 1e-6
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O so assertions are active")
     check_adapters()
     check_models()
+    check_forest()
     print("Adapter selection, storage, bounds and linked dispatch checks passed.")

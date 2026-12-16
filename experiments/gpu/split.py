@@ -8,13 +8,24 @@ import numpy as np
 from compare import cuts
 from dispatch import FEE, SIZES
 from end_to_end import host_engine
+from forest import finish, topology
 from gpu import setup, steps
 from linked import ZONES, bounds, linked_matrices, profiles
 from polish import polish
 
 
 def split_trial(
-    device, pipeline, d, p, pool=None, engine=None, iterations=1000, threshold=0.02, fee=FEE
+    device,
+    pipeline,
+    d,
+    p,
+    pool=None,
+    engine=None,
+    iterations=1000,
+    threshold=0.02,
+    fee=FEE,
+    *,
+    use_forest=True,
 ):
     start = perf_counter()
     if engine is None:
@@ -26,6 +37,7 @@ def split_trial(
     keep = SIZES[lower + build <= min(upper + build) + 1e-6]
     mid = perf_counter()
     template = linked_matrices(d[:ZONES], p[:ZONES])
+    graph = topology(template["A_eq"]) if use_forest else None
     scenarios = d.shape[0] // ZONES
     columns = ZONES * d.shape[1]
 
@@ -39,7 +51,22 @@ def split_trial(
         problem["c"][:columns] = p[region].ravel() / ZONES
         problem["bounds"] = template["bounds"].copy()
         problem["bounds"][:columns, 1] = k
-        lam = states[0, k, region, :, 3].astype(float).ravel() / ZONES
+        state = states[0, k, region]
+        if graph is not None:
+            # Raw PDHG flows propose a basis only. The solver rebuilds
+            # feasible flows in FP64 and checks the entire original LP.
+            hint = np.concatenate(
+                (
+                    state[..., 0].ravel(),
+                    state[..., 1].ravel(),
+                    state[:, :-1, 2].ravel(),
+                    links[0, k, region].ravel(),
+                )
+            )
+            value = finish(problem, graph, hint)
+            if value is not None:
+                return value
+        lam = state[..., 3].astype(float).ravel() / ZONES
         primal = np.concatenate([block[k, region].ravel() for block in schedule])
         return polish(problem, lam, threshold / ZONES, primal)[0]
 
