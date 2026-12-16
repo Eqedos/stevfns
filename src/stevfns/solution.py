@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from .expressions import _number
-from .model import Model, Ref, evaluate
+from .model import Model, Ref, Row, evaluate
 
 
 class OptimizationError(RuntimeError):
@@ -42,10 +42,15 @@ def check_fixed_rows(model: Model) -> None:
     for row in model.rows:
         if any(isinstance(leaf, Ref) for term in row.terms for leaf in term.leaves()):
             continue
-        value = row.residual(())
-        error = abs(value) if row.kind == "conserve" else value
-        if error > 1e-9:
-            raise OptimizationError("infeasible", f"Fixed {row.kind} row at {row.key}")
+        check_fixed_row(row)
+
+
+def check_fixed_row(row: Row) -> None:
+    """Check a row known to contain no variable references."""
+    value = row.residual(())
+    error = abs(value) if row.kind == "conserve" else value
+    if error > 1e-9:
+        raise OptimizationError("infeasible", f"Fixed {row.kind} row at {row.key}")
 
 
 def verify(model: Model, solution: Solution, tolerance: float) -> float:

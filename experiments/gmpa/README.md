@@ -69,6 +69,9 @@ timer covers compilation, solving, independent feasibility checks and
 objective evaluation. Total time excludes imports, CSV export and the
 additional audit. Use `--fresh` to rebuild for each scenario. The JSON
 records all per-scenario times and the median total across series.
+Add `--backend highs` to use the optional direct HiGHS adapter across
+successive budgets with the same network. Use `uv run --locked --extra highs`
+for that command. The default SciPy backend starts a fresh LP each time.
 
 The audit sends the decisions back through the original expressions,
 including each maximum before reformulation. Source balances and costs
