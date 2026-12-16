@@ -7,7 +7,12 @@ from typing import TYPE_CHECKING, Any, assert_never
 
 from stevfns.expressions import Call, Constant, Expr
 from stevfns.model import Model, Ref
-from stevfns.solution import OptimizationError, Solution, UnsupportedModelError
+from stevfns.solution import (
+    OptimizationError,
+    Solution,
+    UnsupportedModelError,
+    check_fixed_rows,
+)
 
 if TYPE_CHECKING:
     import cvxpy as cp
@@ -55,6 +60,10 @@ class CVXPYBackend:
     def solve(self, model: Model) -> Solution:
         """Solve a compiled model and return values in column and row order."""
         import cvxpy as cp
+
+        check_fixed_rows(model)
+        if not model.variables:
+            return Solution((), "constant")
 
         variables = []
         bounds = []

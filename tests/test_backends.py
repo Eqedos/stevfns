@@ -1,0 +1,97 @@
+import math
+
+import pytest
+
+import stevfns as st
+
+
+@pytest.fixture(params=[st.SciPyBackend(), st.CVXPYBackend()], ids=["highs", "cvxpy"])
+def backend(request):
+    return request.param
+
+
+def test_shared_build_decision_and_scenario_dispatch(backend):
+    n = st.Network(scenarios={"low": 0.75, "high": 0.25})
+    build = st.State("units", upper=3, kind="integer", shared=True)
+    dispatch = st.State("dispatch")
+    n.add_process(
+        "plant",
+        cost=6 * build + dispatch,
+        outputs={"power": dispatch},
+        limits=[dispatch - 5 * build],
+    )
+    n.add_process("imports", cost=4 * dispatch, outputs={"power": dispatch})
+    demand = st.Parameter(lambda t, s: {"low": 4, "high": 9}[s])
+    n.add_process("city", inputs={"power": demand})
+    result = n.optimize(backend=backend)
+    # Build one unit: 6 + .75*4 + .25*(5+4*4) = 14.25
+    assert result.objective == pytest.approx(14.25)
+    assert result.states.loc[("low", "plant", 0, "units"), "value"] == pytest.approx(1)
+    assert result.states.loc[("high", "imports", 0, "dispatch"), "value"] == pytest.approx(4)
+    assert result.balances["dual"].isna().all()
+    assert result.process_costs.sum() == pytest.approx(result.objective)
+
+
+def test_mixed_rows_duals_and_offset_prices(backend):
+    n = st.Network()
+    n.add_resource("fuel", balance="curtail")
+    x = st.State("x")
+    n.add_process("buy", outputs={"fuel": 2 * x + 1}, cost=4 * x + 1)
+    n.add_process(
+        "plant",
+        inputs={"fuel": x},
+        outputs={"power": st.Arrow(x, 1)},
+        limits=[x - 10],
+        cost=3 * x,
+    )
+    n.add_process("load", inputs={"power": 5}, times=[1])
+    result = n.optimize(backend=backend)
+    assert result.objective == pytest.approx(24)
+    assert result.balances["dual"].tolist() == pytest.approx([2, 5], abs=1e-6)
+    assert result.balances["curtailment"].max() == pytest.approx(0, abs=1e-6)
+
+
+def test_signs_and_unbounded_lower_bound(backend):
+    n = st.Network()
+    x = st.State("x", lower=-math.inf, upper=4)
+    n.add_process("meter", cost=-x / 2 + 5)
+    result = n.optimize(backend=backend)
+    assert result.objective == pytest.approx(3)
+    assert result.states["value"].iloc[0] == pytest.approx(4)
+
+
+def test_constant_only_balance(backend):
+    n = st.Network()
+    n.add_process("fixed", outputs={"fruit": 1}, cost=5)
+    with pytest.raises(st.OptimizationError, match="infeasible"):
+        n.optimize(backend=backend)
+    n.add_process("load", inputs={"fruit": 1})
+    assert n.optimize(backend=backend).objective == pytest.approx(5)
+
+
+def test_infeasible_and_unbounded(backend):
+    n = st.Network()
+    x = st.State("x")
+    n.add_process("test", cost=-x)
+    with pytest.raises(st.OptimizationError, match="unbounded"):
+        n.optimize(backend=backend)
+    n.add_process("load", inputs={"fruit": 1})
+    with pytest.raises(st.OptimizationError, match="infeasible"):
+        n.optimize(backend=backend)
+
+
+def test_sparse_backend_rejects_nonlinear_terms():
+    n = st.Network()
+    n.add_process("test", cost=st.State("x") * st.State("y"))
+    with pytest.raises(st.UnsupportedModelError, match="affine"):
+        n.optimize(backend=st.SciPyBackend())
+
+
+def test_larger_schedule_sparse_backend():
+    n = st.Network(range(1000))
+    supply = st.State("x", upper=10)
+    n.add_process("plant", outputs={"grid": supply}, cost=2 * supply)
+    n.add_process("load", inputs={"grid": st.Parameter(lambda t, s: t % 7)})
+    result = n.optimize(backend=st.SciPyBackend(presolve=True))
+    assert result.objective == pytest.approx(2 * sum(t % 7 for t in range(1000)))
+    assert len(result.balances) == 1000

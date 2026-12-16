@@ -1,6 +1,7 @@
 """Space Time Energy Vector Flow Networks."""
 
 from .backends.cvxpy import CVXPYBackend
+from .backends.scipy import SciPyBackend
 from .components import Arrow, Process, Resource, schedule
 from .expressions import Expr, Parameter, State, Time, maximum, sqrt
 from .model import Model
@@ -23,6 +24,7 @@ __all__ = [
     "Process",
     "Resource",
     "Result",
+    "SciPyBackend",
     "Solution",
     "State",
     "Time",

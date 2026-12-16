@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from .expressions import _number
-from .model import Model, evaluate
+from .model import Model, Ref, evaluate
 
 
 class OptimizationError(RuntimeError):
@@ -35,6 +35,17 @@ class Solution:
     values: tuple[float, ...]
     solver: str
     duals: tuple[float, ...] | None = None
+
+
+def check_fixed_rows(model: Model) -> None:
+    """Catch impossible boundary demands even if the objective is unbounded."""
+    for row in model.rows:
+        if any(isinstance(leaf, Ref) for term in row.terms for leaf in term.leaves()):
+            continue
+        value = row.residual(())
+        error = abs(value) if row.kind == "conserve" else value
+        if error > 1e-9:
+            raise OptimizationError("infeasible", f"Fixed {row.kind} row at {row.key}")
 
 
 def verify(model: Model, solution: Solution, tolerance: float) -> float:
