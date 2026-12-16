@@ -121,4 +121,11 @@ See the [model guide](docs/model.md) for the equations and modelling
 conventions, the [backend guide](docs/backends.md) for the adapter contract,
 and [CONTRIBUTING.md](CONTRIBUTING.md) for development commands.
 
+## Optional GPU experiments
+
+The [GPU benchmark guide](https://github.com/Eqedos/stevfns/tree/main/experiments/gpu)
+includes a Radeon 860M reference, reproducible CPU and GPU comparisons, and
+instructions for an RX 9070 XT. The experiments use a separate uv group.
+The library and its regular test suite run without GPU dependencies.
+
 Released under the [MIT License](LICENSE).

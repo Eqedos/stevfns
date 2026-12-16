@@ -1,0 +1,111 @@
+# Benchmark a Radeon RX 9070 XT
+
+This experiment compares two ways to screen six investment plans for an
+eight-zone energy network. One runs threaded CPU code with Numba. The other
+runs a WGSL compute shader with wgpu. Both use the same FP64 checks and CPU
+HiGHS solver to finish the remaining plans. These scripts are separate from
+the installable STEVFNs library.
+
+## Run from the repository root
+
+You need Git, [uv](https://docs.astral.sh/uv/getting-started/installation/)
+and a graphics driver exposing Vulkan on the target GPU. The locked
+experiment group installs wgpu, Numba and highspy. You can run this
+experiment without CUDA, ROCm or a separate Vulkan SDK.
+
+```sh
+git clone https://github.com/Eqedos/stevfns.git
+cd stevfns
+uv sync --locked --group gpu --python 3.14
+uv run --locked --group gpu pytest -q
+uv run --locked --group gpu python experiments/gpu/check.py
+uv run --locked --group gpu python experiments/gpu/benchmark.py --list-adapters
+```
+
+Check for a physical RX 9070 XT with Vulkan. A separate integrated GPU
+may also appear. The next command refuses to substitute a different GPU.
+The adapter filter ignores case and spaces. If the driver reports a
+different name, verify the physical card before changing the filter.
+
+```sh
+uv run --locked --group gpu python experiments/gpu/benchmark.py --device "9070 XT" --backend Vulkan --output benchmark-results/9070xt.json
+uv run --locked --group gpu python experiments/gpu/report.py benchmark-results/9070xt.json
+```
+
+An existing output file is preserved. Choose a fresh name for a rerun.
+If Vulkan is unavailable on Windows but the card appears under D3D12, try
+`--backend D3D12` and label the API difference. Other GPU scripts accept
+`STEVFNS_GPU` and `STEVFNS_BACKEND` environment variables. In PowerShell
+set `$env:STEVFNS_GPU = "9070 XT"` and `$env:STEVFNS_BACKEND = "Vulkan"`
+before using those scripts. Without filters they prefer discrete hardware.
+
+## Interpret the comparison
+
+These are warm wall-clock medians in milliseconds, from
+[the reference file](reference-860m.json) on a Ryzen AI 7 350 and Radeon
+860M under Windows. The CPU and GPU columns use the same specialized
+algorithm. Stock `Network.optimize()` takes a different path.
+
+| Scenarios | CPU screen | GPU screen | CPU path total | GPU path total | Optimal cost |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 44.46 | 28.80 | 88.53 | 66.05 | 4147.86867182 |
+| 16 | 136.19 | 92.44 | 298.04 | 250.65 | 4149.52733373 |
+
+Both choose three units per zone. Settings are seed 23, eight zones,
+168 hours, 1,000 PDHG steps, eight CPU screening workers and four LP
+workers. Each case discards one warm-up per path and alternates execution
+order across seven timed repetitions. The runner checks every answer
+against a separate HiGHS master using dual cuts. A different capacity or
+objective discrepancy above `1e-6` fails the run.
+
+- **Screen** includes allocation, transfer, shader dispatch, synchronized
+  readback, FP64 bounds, schedule repair and candidate elimination. CPU
+  timing includes corresponding preparation and checks.
+- **Finish** includes building a shared sparse template, solving surviving
+  plans by scenario in parallel and checking full-model feasibility and
+  the primal-dual gap. The CPU performs this step on both paths.
+- **Total** is measured directly. It excludes imports, device and pipeline
+  setup, reference solves, compilation of the CPU kernel, network-to-array
+  compilation and result table construction. Stage medians need not sum
+  to the median total. The report includes setup, first calls, ranges and
+  raw samples. Device setup excludes enumeration.
+
+Use the desktop CPU run to judge the benefit of acceleration on that
+computer. A comparison to the laptop also reflects different CPUs, memory,
+drivers and thermals. Keep the machine idle during measurements. Report
+the processor model alongside the JSON if the OS exposes only a family ID.
+
+## Optional scaling and validation
+
+A larger run tests whether more scenarios amortize device overhead. The
+independent CPU reference may take considerably longer than the GPU pass.
+
+```sh
+uv run --locked --group gpu python experiments/gpu/benchmark.py --device "9070 XT" --backend Vulkan --scenarios 64 --repeat 5 --output benchmark-results/9070xt-64.json
+uv run --locked --group gpu python experiments/gpu/report.py benchmark-results/9070xt-64.json --reference experiments/gpu/reference-860m-64.json
+```
+
+The [64-scenario baseline](reference-860m-64.json) took 1,135 ms on the CPU
+path and 961 ms on the GPU path. The expected objective is 4152.20652133.
+For additional checks, set the two device environment
+variables above and run individual scripts as needed.
+
+| Script under `experiments/gpu` | Purpose |
+| --- | --- |
+| `compare.py` | Profile library stages, direct sparse assembly and warm CPU cuts |
+| `storage.py` | Exact dynamic programming for an isolated inventory chain |
+| `gpu.py` | GPU screening on that chain, checked against six LPs |
+| `linked.py` | Eight-zone screening and full LP finish |
+| `polish.py` | Sensitivity to active-set thresholds |
+| `same_math.py` | Compare CPU and GPU screening alone |
+| `end_to_end.py` | Compare paths using one joint final LP per remaining size |
+| `split.py` | Compare sequential and four-worker scenario finishes |
+| `validate.py` | Build a full STEVFNs MILP and check held-out demand profiles |
+| `stress.py` | Check both devices against exhaustive dispatch for 48 cases including ties |
+
+Run each with `uv run --locked --group gpu python experiments/gpu/SCRIPT.py`.
+Leave assertions enabled. The scripts use deterministic synthetic data and
+require no downloads of external models. See [the method](method.md) for
+the mathematical assumptions, observed limits and research references.
+
+For an agent-assisted run, use the [desktop handoff prompt](HANDOFF.md).
