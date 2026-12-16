@@ -14,16 +14,22 @@ from split import split_trial
 
 def check_fusion():
     """Compare every lane before the LP finish could hide a shader error."""
-    for hours, count in ((2, 1), (17, 31), (168, 1000), (256, 100)):
+    for hours, count in ((2, 1), (17, 31), (168, 1000), (256, 100), (257, 43), (720, 999)):
         d, p = profiles(2, hours)
         device, pipeline = setup(hours, ZONES)
         expected = steps(device, pipeline, d, p, (count,), linked=True)
-        device, pipeline = setup(hours, ZONES, fused_iterations=count)
-        actual = steps(device, pipeline, d, p, (count,), linked=True)
-        for observed, reference in zip(actual, expected, strict=True):
-            np.testing.assert_allclose(
-                observed, reference, atol=1e-4, rtol=1e-5, equal_nan=False
-            )
+        device.destroy()
+        options = [{"fused_iterations": count}] if hours <= 256 else []
+        if hours >= 168:
+            options.append({"tiled_iterations": count})
+        for settings in options:
+            device, pipeline = setup(hours, ZONES, **settings)
+            actual = steps(device, pipeline, d, p, (count,), linked=True)
+            device.destroy()
+            for observed, reference in zip(actual, expected, strict=True):
+                np.testing.assert_allclose(
+                    observed, reference, atol=1e-4, rtol=1e-5, equal_nan=False
+                )
 
 
 def run():

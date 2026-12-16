@@ -16,7 +16,7 @@ from adapters import BACKENDS, select
 from compare import cuts
 from dispatch import FEE
 from end_to_end import host_engine
-from gpu import setup, supports_fusion
+from gpu import setup, supports_fusion, tile_schedule
 from linked import ZONES, linked_matrices, profiles
 from report import revision, save_report
 from split import split_trial
@@ -35,7 +35,7 @@ def arguments():
     parser.add_argument("--backend", choices=BACKENDS)
     parser.add_argument("--scenarios", type=int, nargs="+", default=[4, 16])
     parser.add_argument(
-        "--kernel", choices=("fused", "step"), help="Default: fuse when the week fits"
+        "--kernel", choices=("fused", "tiled", "step"), help="Tile horizons over 256 hours"
     )
     parser.add_argument("--finish", choices=("forest", "highs"), default="forest")
     parser.add_argument("--hours", type=int, default=168)
@@ -64,7 +64,7 @@ def arguments():
     if args.kernel == "fused" and not fits:
         parser.error("The fused kernel supports up to 256 hours with eight zones")
     if args.kernel is None:
-        args.kernel = "fused" if fits else "step"
+        args.kernel = "fused" if fits else "tiled"
     return args
 
 
@@ -161,8 +161,13 @@ def main():
         except (RuntimeError, ValueError) as exc:
             raise SystemExit(str(exc)) from exc
         start = perf_counter()
-        fused_iterations = args.iterations if args.kernel == "fused" else None
-        device, pipeline = setup(args.hours, ZONES, adapter, fused_iterations=fused_iterations)
+        device, pipeline = setup(
+            args.hours,
+            ZONES,
+            adapter,
+            fused_iterations=args.iterations if args.kernel == "fused" else None,
+            tiled_iterations=args.iterations if args.kernel == "tiled" else None,
+        )
         setup_seconds = perf_counter() - start
         gpu = {
             k: adapter.info.get(k)
@@ -196,6 +201,8 @@ def main():
         "cases": [],
     }
     print("First call excluded per case.")
+    if args.kernel == "tiled":
+        report["tile_schedule"] = tile_schedule(args.hours, args.iterations)
     for count in args.scenarios:
         print(f"Checking {count} scenarios against the HiGHS reference...", flush=True)
         report["cases"].append(run_case(args, device, pipeline, count))

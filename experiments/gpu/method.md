@@ -34,6 +34,15 @@ See [validate.py](validate.py) for the same construction with the public API.
    phase finish reading its neighbours before the next overwrite. At
    168 hours this uses 10,752 bytes of shared memory. All iterations
    run in one dispatch, followed by one readback.
+   For longer horizons the tiled entry point shares the same update.
+   One step depends on at most one hour on either side. To advance
+   20 steps, load 256 hours and write only the middle 216. The next
+   dispatch reads those results, including the previous tile's storage.
+   A shorter final pass uses a smaller overlap. Only the actual first
+   and last hours have zero boundary stock. The CPU finish always solves
+   a complete scenario. The runner limits GPU storage by batching
+   independent scenarios and reports (steps, repetitions, tiles) for
+   each pass in `tile_schedule`.
    The [step shader](linked.wgsl) updates one plan, scenario, zone and hour per
    invocation. It reads the previous iterate, including neighbours in time
    and space, then writes to another buffer. Recomputing two nearby flows
