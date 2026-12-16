@@ -15,3 +15,8 @@
 - Period spaces occurrences. Arrow delay is destination minus source. Resolve
   inputs at t - delay and outputs at t + delay, including negative delays.
   Never discard a resource endpoint because it falls outside the schedule.
+- Use withdrawals minus supplies for compiled residuals. Conservation requires
+  zero and curtailment allows nonpositive residuals. Public net inflow uses
+  the opposite sign. Test both directions whenever editing incidence logic.
+- Share columns across scenarios only for explicitly shared states, never
+  across occurrences. Weight costs once and enforce every scenario's rows.

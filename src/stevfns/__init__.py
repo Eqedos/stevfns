@@ -2,6 +2,7 @@
 
 from .components import Arrow, Process, Resource, schedule
 from .expressions import Expr, Parameter, State, Time, maximum, sqrt
+from .model import Model
 from .network import Edge, Graph, Network, Placement
 
 __all__ = [
@@ -9,6 +10,7 @@ __all__ = [
     "Edge",
     "Expr",
     "Graph",
+    "Model",
     "Network",
     "Parameter",
     "Placement",
