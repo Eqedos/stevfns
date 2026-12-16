@@ -13,6 +13,8 @@ from .expressions import Scalar, Time, _label, _number
 
 if TYPE_CHECKING:
     from .model import Model
+    from .results import Result
+    from .solution import Backend
 
 Node: TypeAlias = tuple[str, Time]
 
@@ -190,6 +192,15 @@ class Network:
                 _validate_connections(updates[name])
         self._processes.update(updates)
         del self._resources[other]
+
+    def optimize(self, *, backend: Backend, tolerance: float = 1e-6) -> Result:
+        """Solve and check all bounds, integrality and rows to absolute tolerance."""
+        from .results import Result
+        from .solution import verify
+
+        model = self.compile()
+        solution = backend.solve(model)
+        return Result(model, solution, verify(model, solution, tolerance))
 
     def compile(self) -> Model:
         """Build the scenario-weighted optimization model without solving."""
