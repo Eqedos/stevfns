@@ -137,20 +137,109 @@ def _bind(
     raise TypeError(f"Unsupported expression {rule!r}")
 
 
-def compile_model(network: Network) -> Model:
-    """Build one balance per scenario and resource node, substituting flows."""
+_NEGATIVE = Constant(-1.0)
+
+
+def _signed(edge: Edge, rule: Expr) -> Expr:
+    return rule if edge.port.direction == "input" else Call("mul", (rule, _NEGATIVE))
+
+
+@dataclass(frozen=True, slots=True)
+class _Binding:
+    """Position of a parameterized cost, limit or flow in an expanded network."""
+
+    key: Key
+    rule: Expr
+    row: int | None = None  # None for costs
+    term: int = 0
+    flow: int | None = None
+
+
+@dataclass(frozen=True)
+class _Plan:
+    """Immutable topology and static rules. Never retain evaluated callback data."""
+
+    probabilities: Mapping[str, float]
+    variables: tuple[Variable, ...]
+    columns: Mapping[StateKey, int]
+    costs: Mapping[Key, Expr]
+    rows: tuple[Row, ...]
+    flows: tuple[Flow, ...]
+    bindings: tuple[_Binding, ...]
+    shared_data: frozenset[str]
+
+    def bind(self) -> Model:
+        if not self.bindings:
+            return Model(
+                self.probabilities,
+                self.variables,
+                self.columns,
+                self.costs,
+                self.flows,
+                self.rows,
+            )
+        costs = dict(self.costs)
+        rows = list(self.rows)
+        flows = list(self.flows)
+        terms: dict[int, list[Expr]] = {}
+        data: dict[Key, dict[Parameter, Constant]] = {}
+        for binding in self.bindings:
+            key = binding.key
+            # Only retain a callback cache across rules when a process has
+            # multiple dynamic rules. Other occurrences can release it now.
+            cache = data.setdefault(key, {}) if key[1] in self.shared_data else {}
+            rule = _bind(binding.rule, key, self.columns, cache)
+            if binding.row is None:
+                costs[key] = rule
+                continue
+            if binding.flow is not None:
+                edge = flows[binding.flow].edge
+                flows[binding.flow] = Flow(key[0], edge, rule)
+                rule = _signed(edge, rule)
+            index = binding.row
+            if index not in terms:
+                terms[index] = list(rows[index].terms)
+            terms[index][binding.term] = rule
+        for index, values in terms.items():
+            row = rows[index]
+            rows[index] = Row(row.key, row.kind, tuple(values))
+        return Model(
+            self.probabilities,
+            self.variables,
+            self.columns,
+            MappingProxyType(costs),
+            tuple(flows),
+            tuple(rows),
+        )
+
+
+def _prepare(network: Network) -> _Plan:
+    """Expand columns and rows once, leaving parameterized rules for each compile."""
     graph = network.expand()
     if not graph.process_nodes:
         raise ValueError("Add at least one process before compiling a network")
+    # Inspect each template once. Avoid hashing a full expression tree at
+    # every occurrence. The graph retains its original rule objects.
+    dynamic: set[int] = set()
+    shared_data: set[str] = set()
+    for name, placement in network.processes.items():
+        process = placement.process
+        rules = (process.cost, *process.limits, *(p.arrow.flow for p in process.ports))
+        selected = [
+            id(rule) for rule in rules if any(isinstance(v, Parameter) for v in rule.leaves())
+        ]
+        dynamic.update(selected)
+        if len(selected) > 1:
+            shared_data.add(name)
     variables: list[Variable] = []
     columns: dict[StateKey, int] = {}
     costs: dict[Key, Expr] = {}
     rows: list[Row] = []
     flows: list[Flow] = []
+    bindings: list[_Binding] = []
     shared: dict[tuple[str, Time, str], int] = {}
-    negative = Constant(-1.0)
+    positions = {node: i for i, node in enumerate(graph.resource_nodes)}
     for scenario in network.scenarios:
-        data: dict[tuple[str, Time], dict[Parameter, Constant]] = {}
         for node, process in graph.process_nodes.items():
             name, time = node
             key = (scenario, name, time)
@@ -166,28 +255,47 @@ def compile_model(network: Network) -> Model:
                 variables.append(
                     Variable(None if state.shared else scenario, name, time, state)
                 )
-            data[node] = {}
-            costs[key] = _bind(process.cost, key, columns, data[node])
+            if id(process.cost) in dynamic:
+                bindings.append(_Binding(key, process.cost))
+                costs[key] = process.cost
+            else:
+                costs[key] = _bind(process.cost, key, columns, {})
             for limit in process.limits:
-                rows.append(Row(key, "limit", (_bind(limit, key, columns, data[node]),)))
+                if id(limit) in dynamic:
+                    bindings.append(_Binding(key, limit, len(rows)))
+                else:
+                    limit = _bind(limit, key, columns, {})
+                rows.append(Row(key, "limit", (limit,)))
 
-        terms: dict[Key, list[Expr]] = {}
+        terms: list[list[Expr]] = [[] for _ in positions]
         for edge in graph.edges:
-            rule = _bind(
-                edge.port.arrow.flow, (scenario, *edge.process), columns, data[edge.process]
-            )
+            key = (scenario, *edge.process)
+            rule = edge.port.arrow.flow
+            i = positions[edge.resource]
+            if id(rule) in dynamic:
+                bindings.append(_Binding(key, rule, len(rows) + i, len(terms[i]), len(flows)))
+            else:
+                rule = _bind(rule, key, columns, {})
             flows.append(Flow(scenario, edge, rule))
-            signed = rule if edge.port.direction == "input" else Call("mul", (rule, negative))
-            terms.setdefault((scenario, *edge.resource), []).append(signed)
-        for resource, circle in graph.resource_nodes.items():
+            terms[i].append(_signed(edge, rule))
+        for (resource, circle), values in zip(graph.resource_nodes.items(), terms, strict=True):
             key = (scenario, *resource)
-            rows.append(Row(key, circle.balance_at(resource[1]), tuple(terms[key])))
+            rows.append(Row(key, circle.balance_at(resource[1]), tuple(values)))
 
-    return Model(
+    return _Plan(
         network.scenarios,
         tuple(variables),
         MappingProxyType(columns),
         MappingProxyType(costs),
-        tuple(flows),
         tuple(rows),
+        tuple(flows),
+        tuple(bindings),
+        frozenset(shared_data),
     )
+
+
+def compile_model(network: Network) -> Model:
+    """Compile a fresh snapshot, reusing the topology while the network is unchanged."""
+    if network._plan is None:
+        network._plan = _prepare(network)
+    return network._plan.bind()
