@@ -1,10 +1,12 @@
 """Time complete GPU screening passes and check bounds against HiGHS."""
 
+import os
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 import wgpu
+from adapters import select
 from compare import fixed_costs
 from dispatch import FEE, SIZES, data
 from screen import price_bounds, repair, screen
@@ -12,19 +14,18 @@ from screen import price_bounds, repair, screen
 CHECKS = (10, 30, 100, 200, 300)
 
 
-def setup(hours, zones=1):
-    adapters = wgpu.gpu.enumerate_adapters_sync()
-    adapter = next(
-        a
-        for a in adapters
-        if a.info["adapter_type"] in ("IntegratedGPU", "DiscreteGPU")
-        and a.info["backend_type"] in ("Vulkan", "D3D12", "Metal")
-    )
+def setup(hours, zones=1, adapter=None):
+    if adapter is None:
+        adapter = select(
+            wgpu.gpu.enumerate_adapters_sync(),
+            os.environ.get("STEVFNS_GPU", ""),
+            os.environ.get("STEVFNS_BACKEND", ""),
+        )
     print(adapter.info["device"], adapter.info["backend_type"])
     device = adapter.request_device_sync()
-    text = Path(__file__).with_name("step.wgsl").read_text()
+    text = Path(__file__).with_name("step.wgsl").read_text(encoding="utf-8")
     if zones > 1:
-        text = Path(__file__).with_name("linked.wgsl").read_text()
+        text = Path(__file__).with_name("linked.wgsl").read_text(encoding="utf-8")
         text = text.replace("ZONES_PLACEHOLDER", f"{zones}u")
     module = device.create_shader_module(code=text.replace("HOURS_PLACEHOLDER", f"{hours}u"))
     pipeline = device.create_compute_pipeline(
