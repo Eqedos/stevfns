@@ -11,6 +11,8 @@ def load(path):
 
 
 def compare(reference, run):
+    if not run.get("gpu") or not reference.get("gpu"):
+        raise ValueError("GPU comparisons require a GPU run in both reports")
     for name, value in reference["settings"].items():
         if run["settings"][name] != value:
             raise ValueError(f"Nonmatching setting {name}. Run with the reference defaults.")
@@ -20,6 +22,10 @@ def compare(reference, run):
         print("Warning: graphics APIs differ.")
     if reference["packages"] != run["packages"]:
         print("Warning: package versions differ.")
+    for key, default in (("kernel", "step"), ("finish", "highs")):
+        before, after = reference.get(key, default), run.get(key, default)
+        if before != after:
+            print(f"Different {key}: {before} vs {after}. Ratios include algorithm changes.")
     cases = {c["scenarios"]: c for c in run["cases"]}
     for original in reference["cases"]:
         count = original["scenarios"]
@@ -33,7 +39,7 @@ def compare(reference, run):
         ):
             raise ValueError(f"Reference solution changed for {count} scenarios")
         print(f"\n{count} scenarios, objective {result['objective']:.8f}")
-        print("Stage       860M ms   New GPU ms   New CPU ms   860M/new   CPU/GPU")
+        print("Stage        Ref ms   New GPU ms   New CPU ms    Ref/new   CPU/GPU")
         for stage in ("screen", "finish", "total"):
             before = original["gpu"]["median_s"][stage]
             gpu = case["gpu"]["median_s"][stage]

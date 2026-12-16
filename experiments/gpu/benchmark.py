@@ -27,11 +27,13 @@ def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list-adapters", action="store_true")
     parser.add_argument(
+        "--cpu-only", action="store_true", help="Skip GPU enumeration, setup and execution"
+    )
+    parser.add_argument(
         "--device",
-        default=os.environ.get("STEVFNS_GPU", ""),
         help="Require a GPU name substring, ignoring spaces and case.",
     )
-    parser.add_argument("--backend", choices=BACKENDS, default=os.getenv("STEVFNS_BACKEND"))
+    parser.add_argument("--backend", choices=BACKENDS)
     parser.add_argument("--scenarios", type=int, nargs="+", default=[4, 16])
     parser.add_argument(
         "--kernel", choices=("fused", "step"), help="Default: fuse when the week fits"
@@ -51,6 +53,14 @@ def arguments():
         parser.error("Use a nonnegative seed and at least two hours")
     if len(set(args.scenarios)) != len(args.scenarios):
         parser.error("Pass distinct scenario counts")
+    if args.cpu_only:
+        if args.list_adapters or args.device is not None or args.backend or args.kernel:
+            parser.error("Do not combine --cpu-only with GPU selection or enumeration")
+        return args
+    if args.device is None:
+        args.device = os.environ.get("STEVFNS_GPU", "")
+    if args.backend is None:
+        args.backend = os.environ.get("STEVFNS_BACKEND", "")
     fits = supports_fusion(args.hours, ZONES)
     if args.kernel == "fused" and not fits:
         parser.error("The fused kernel supports up to 256 hours with eight zones")
@@ -90,10 +100,11 @@ def run_case(args, device, pipeline, scenarios):
     winner, target, path = cuts(d, p, FEE, assemble=linked_matrices)
     reference_s = perf_counter() - t
     first = {}
-    samples = {"CPU": [], "GPU": []}
+    paths = ("CPU",) if args.cpu_only else ("CPU", "GPU")
+    samples = {name: [] for name in paths}
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         for rep in range(args.repeat + 1):
-            for name in ("CPU", "GPU") if rep % 2 else ("GPU", "CPU"):
+            for name in paths if rep % 2 else reversed(paths):
                 result = split_trial(
                     device,
                     pipeline,
@@ -113,17 +124,8 @@ def run_case(args, device, pipeline, scenarios):
                     samples[name].append(times)
                 else:
                     first[name] = times
-    cpu, gpu = (summarize(samples[k]) for k in ("CPU", "GPU"))
-    speedups = {
-        stage: cpu["median_s"][stage] / gpu["median_s"][stage] for stage in ("screen", "total")
-    }
     print(f"{scenarios} scenarios, capacity {winner}, objective {target:.8f}")
-    for name, stats in (("CPU", cpu), ("GPU", gpu)):
-        print(name, "median ms", {k: round(v * 1000, 2) for k, v in stats["median_s"].items()})
-    print(
-        f"CPU time / GPU time: screen {speedups['screen']:.2f}x, total {speedups['total']:.2f}x"
-    )
-    return {
+    result = {
         "scenarios": scenarios,
         "reference": {
             "choice": winner,
@@ -132,15 +134,37 @@ def run_case(args, device, pipeline, scenarios):
             "seconds": reference_s,
         },
         "first_call_s": first,
-        "cpu": cpu,
-        "gpu": gpu,
-        "speedups": speedups,
     }
+    for name in paths:
+        stats = summarize(samples[name])
+        result[name.lower()] = stats
+        print(name, "median ms", {k: round(v * 1000, 2) for k, v in stats["median_s"].items()})
+    if not args.cpu_only:
+        speedups = {
+            stage: result["cpu"]["median_s"][stage] / result["gpu"]["median_s"][stage]
+            for stage in ("screen", "total")
+        }
+        result["speedups"] = speedups
+        print(
+            f"CPU time / GPU time: screen {speedups['screen']:.2f}x, "
+            f"total {speedups['total']:.2f}x"
+        )
+    return result
+
+
+def save_report(output, report):
+    """Validate before opening the file and flush it before announcing success."""
+    data = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x", encoding="utf-8") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def main():
     args = arguments()
-    adapters = wgpu.gpu.enumerate_adapters_sync()
+    adapters = [] if args.cpu_only else wgpu.gpu.enumerate_adapters_sync()
     if args.list_adapters:
         for a in adapters:
             print(a.info["device"], a.info["adapter_type"], a.info["backend_type"])
@@ -149,20 +173,26 @@ def main():
         return
     if not __debug__:
         raise SystemExit("Assertions are required. Remove -O or PYTHONOPTIMIZE.")
-    try:
-        adapter = select(adapters, args.device, args.backend or "")
-    except (RuntimeError, ValueError) as exc:
-        raise SystemExit(str(exc)) from exc
     nb.set_num_threads(min(args.threads, nb.get_num_threads()))
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     output = args.output or Path("benchmark-results") / f"run-{timestamp}.json"
     if output.exists():
         raise SystemExit(f"Output exists: {output}. Choose a new path.")
-    start = perf_counter()
-    fused_iterations = args.iterations if args.kernel == "fused" else None
-    device, pipeline = setup(args.hours, ZONES, adapter, fused_iterations=fused_iterations)
-    setup_seconds = perf_counter() - start
-    info = adapter.info
+    device = pipeline = gpu = setup_seconds = None
+    if not args.cpu_only:
+        try:
+            adapter = select(adapters, args.device, args.backend)
+        except (RuntimeError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
+        start = perf_counter()
+        fused_iterations = args.iterations if args.kernel == "fused" else None
+        device, pipeline = setup(args.hours, ZONES, adapter, fused_iterations=fused_iterations)
+        setup_seconds = perf_counter() - start
+        gpu = {
+            k: adapter.info.get(k)
+            for k in ("device", "adapter_type", "backend_type", "description", "vendor")
+        }
+        print(f"Device and pipeline setup {setup_seconds:.3f} s.")
     report = {
         "utc": timestamp,
         "revision": revision(),
@@ -170,10 +200,7 @@ def main():
         "os": platform.system(),
         "architecture": platform.machine(),
         "cpu": platform.processor(),
-        "gpu": {
-            k: info.get(k)
-            for k in ("device", "adapter_type", "backend_type", "description", "vendor")
-        },
+        "gpu": gpu,
         "packages": {
             k: version(k) for k in ("stevfns", "numpy", "scipy", "highspy", "numba", "wgpu")
         },
@@ -192,14 +219,11 @@ def main():
         "sample_columns": ["screen", "finish", "total"],
         "cases": [],
     }
-    print(f"Device and pipeline setup {setup_seconds:.3f} s. First call excluded per case.")
+    print("First call excluded per case.")
     for count in args.scenarios:
         print(f"Checking {count} scenarios against the HiGHS reference...", flush=True)
         report["cases"].append(run_case(args, device, pipeline, count))
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("x", encoding="utf-8") as f:
-        json.dump(report, f, indent=2, allow_nan=False)
-        f.write("\n")
+    save_report(output, report)
     print("Verified and saved", output)
 
 
