@@ -24,6 +24,9 @@ dependencies = [
     "scipy>=1.13",
 ]
 
+[project.optional-dependencies]
+highs = ["highspy>=1.12,<2"]
+
 [dependency-groups]
 dev = [
     "mypy>=1.17",

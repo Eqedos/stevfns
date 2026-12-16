@@ -1,6 +1,7 @@
 """Space Time Energy Vector Flow Networks."""
 
 from .backends.cvxpy import CVXPYBackend
+from .backends.highs import HighsBackend
 from .backends.scipy import SciPyBackend
 from .components import Arrow, Process, Resource, schedule
 from .expressions import Expr, Parameter, State, Time, maximum, sqrt
@@ -16,6 +17,7 @@ __all__ = [
     "Edge",
     "Expr",
     "Graph",
+    "HighsBackend",
     "Model",
     "Network",
     "OptimizationError",

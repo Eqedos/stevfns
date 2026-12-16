@@ -178,7 +178,7 @@ class _Plan:
                 self.flows,
                 self.rows,
             )
-        costs = dict(self.costs)
+        costs = None
         rows = list(self.rows)
         flows = list(self.flows)
         terms: dict[int, list[Expr]] = {}
@@ -190,6 +190,8 @@ class _Plan:
             cache = data.setdefault(key, {}) if key[1] in self.shared_data else {}
             rule = _bind(binding.rule, key, self.columns, cache)
             if binding.row is None:
+                if costs is None:
+                    costs = dict(self.costs)
                 costs[key] = rule
                 continue
             if binding.flow is not None:
@@ -207,7 +209,7 @@ class _Plan:
             self.probabilities,
             self.variables,
             self.columns,
-            MappingProxyType(costs),
+            self.costs if costs is None else MappingProxyType(costs),
             tuple(flows),
             tuple(rows),
         )

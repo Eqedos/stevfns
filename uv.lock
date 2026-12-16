@@ -1661,6 +1661,11 @@ dependencies = [
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
 
+[package.optional-dependencies]
+highs = [
+    { name = "highspy" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "mypy" },
@@ -1678,10 +1683,12 @@ gpu = [
 [package.metadata]
 requires-dist = [
     { name = "cvxpy", specifier = ">=1.7.1,<2" },
+    { name = "highspy", marker = "extra == 'highs'", specifier = ">=1.12,<2" },
     { name = "numpy", specifier = ">=2" },
     { name = "pandas", specifier = ">=2.2.2" },
     { name = "scipy", specifier = ">=1.13" },
 ]
+provides-extras = ["highs"]
 
 [package.metadata.requires-dev]
 dev = [

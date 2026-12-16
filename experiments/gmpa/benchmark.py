@@ -22,7 +22,7 @@ def revision(path):
 
 
 def measure(args, targets):
-    backend = st.SciPyBackend()
+    backend = st.HighsBackend() if args.backend == "highs" else st.SciPyBackend()
     records = []
     case = network = decisions = None
     for scenario in args.scenarios:
@@ -77,6 +77,7 @@ def main():
     parser.add_argument("repository", type=Path, help="Trusted checkout of stevfns-gmpa")
     parser.add_argument("case", choices=("sample_autarky", "sample_collab"))
     parser.add_argument("scenarios", nargs="+")
+    parser.add_argument("--backend", choices=("scipy", "highs"), default="scipy")
     parser.add_argument("--fresh", action="store_true", help="Rebuild for every scenario")
     parser.add_argument("--repeat", type=int, default=3, help="Independent series from scratch")
     parser.add_argument("--reference", type=Path, help="JSON from reference.py")
@@ -106,6 +107,7 @@ def main():
         "python": platform.python_version(),
         "packages": {key: version(key) for key in ("scipy", "numpy", "pandas", "cvxpy")},
         "case": args.case,
+        "backend": args.backend,
         "fresh": args.fresh,
         "runs": [],
     }
