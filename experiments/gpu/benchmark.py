@@ -1,10 +1,8 @@
 """Compare matched CPU and GPU planning runs and save a portable JSON report."""
 
 import argparse
-import json
 import os
 import platform
-import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from importlib.metadata import version
@@ -20,6 +18,7 @@ from dispatch import FEE
 from end_to_end import host_engine
 from gpu import setup, supports_fusion
 from linked import ZONES, linked_matrices, profiles
+from report import revision, save_report
 from split import split_trial
 
 
@@ -67,19 +66,6 @@ def arguments():
     if args.kernel is None:
         args.kernel = "fused" if fits else "step"
     return args
-
-
-def revision():
-    """Do not collect machine names, paths, credentials or remote URLs."""
-    try:
-        return subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            cwd=Path(__file__).parent,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-    except (OSError, subprocess.CalledProcessError):
-        return None
 
 
 def summarize(samples):
@@ -150,16 +136,6 @@ def run_case(args, device, pipeline, scenarios):
             f"total {speedups['total']:.2f}x"
         )
     return result
-
-
-def save_report(output, report):
-    """Validate before opening the file and flush it before announcing success."""
-    data = json.dumps(report, indent=2, allow_nan=False) + "\n"
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("x", encoding="utf-8") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
 
 
 def main():

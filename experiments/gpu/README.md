@@ -104,8 +104,47 @@ uv run --locked --group gpu python experiments/gpu/report.py benchmark-results/9
 
 The [64-scenario baseline](reference-860m-64.json) took 1,135 ms on the CPU
 path and 961 ms on the GPU path. The expected objective is 4152.20652133.
-For additional checks, set the two device environment
+For additional GPU checks, set the two device environment
 variables above and run individual scripts as needed.
+
+## Compare with HiGHS and TZ-HiGHS
+
+[lp_baseline.py](lp_baseline.py) runs a CPU-only capacity master on the
+same input profiles as an existing checked report. It shares one sparse
+template across scenarios and reuses a single-threaded solver per scenario
+across capacity changes. Cut selection uses a verified dual bound for each
+scenario. The default worker count matches the report's CPU finish. Use
+`--workers 8` to match an eight-thread screening budget.
+
+```sh
+OPENBLAS_NUM_THREADS=1 uv run --locked --group gpu python experiments/gpu/lp_baseline.py benchmark-results/9070xt-64.json --workers 8 --output benchmark-results/highs-64.json
+```
+
+The script defaults to simplex. HiPO needs the matching extras. The
+[TransitionZero fork](https://github.com/transition-zero/TZ-HiGHS) and
+stock HiGHS both provide the module `highspy`. Install only one per
+environment. These optional Linux commands keep the fork out of the
+locked project environment.
+
+```sh
+uv venv --python 3.14 .venv/tz
+uv pip install --python .venv/tz/bin/python numpy scipy pandas wgpu 'tz-highspy[extras]==1.0.1+highs1.16.1' --find-links https://github.com/transition-zero/TZ-HiGHS/releases/expanded_assets/v1.0.1
+PYTHONPATH=src OPENBLAS_NUM_THREADS=1 .venv/tz/bin/python experiments/gpu/lp_baseline.py benchmark-results/9070xt-64.json --workers 8 --output benchmark-results/tz-64.json
+```
+
+For HiPO, add `--solver hipo` and select a new output file. For upstream
+HiPO use another isolated environment and `'highspy[extras]==1.16.1'`
+in place of the fork, omitting the GitHub link.
+
+Each measured trial includes template construction, solver creation, all
+required LPs, verification and capacity selection. It excludes input
+generation, pool setup and the external reference check. The script
+discards one warm-up and matches the report's repetition count. Every
+trial must match its choice and objective within `1e-6`. A speed ratio
+against this master reflects both algorithms and hardware. Compare the
+two paths in `benchmark.py` to isolate the benefit of GPU screening.
+
+## Other experiments
 
 | Script under `experiments/gpu` | Purpose |
 | --- | --- |
