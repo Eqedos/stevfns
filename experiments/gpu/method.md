@@ -26,7 +26,7 @@ See [validate.py](validate.py) for the same construction with the public API.
 
 ## How the algorithm works
 
-1. **Screen.** Run primal–dual hybrid gradient on all six fixed plans.
+1. **Screen.** By default, run primal–dual hybrid gradient on all six fixed plans.
    The [fused shader](fused.wgsl) gives each plan and scenario its own
    workgroup. One invocation holds all zones at an hour, so transfers
    stay local. The group shares prices before the primal update and
@@ -120,6 +120,31 @@ running every cheap unit at capacity with no storage or transfers.
 At zero investment cost the largest capacity can reproduce any smaller
 plan, so only its dispatch needs to be solved. The fixed-work hardware
 comparison disables these shortcuts.
+
+## Adaptive planning
+
+With `--adaptive`, both paths first construct inventory schedules in FP64.
+The [inventory pass](adaptive.py) stores spare generation locally and then
+works backwards to leave just enough stock for later deficits. Spare output
+can replace backup generation in other zones along lines with room. Each
+line carries the sent amount after all previous losses. Limiting this search
+to 32 links bounds the work on large rings. The final LP still includes
+every line. The code checks every box and balance before using a cost.
+
+Starting from a backup price of five where needed, the algorithm propagates
+discounted future values backwards along storage and then tries two rounds
+of neighbouring prices. Half a line's capacity is a guess for export when
+estimating prices. All cuts still use the full bounds and actual costs.
+It starts at sizes three and four, then constructs additional schedules for
+any other size the cuts could not rule out. This also works when the
+optimum lies outside the initial pair. The uniform price bound above covers
+all sizes, including the exact dispatch up to the minimum load.
+
+On the CPU the schedule itself proposes a starting basis. The GPU refines
+only the surviving plans with PDHG, so the iteration setting applies to
+the GPU alone in this mode. The GPU may save pivots but adds transfer and
+launch costs. A proven no-build decision skips the device on both paths.
+The same full FP64 certificate and HiGHS recovery apply throughout.
 
 ## Lessons for the main package
 

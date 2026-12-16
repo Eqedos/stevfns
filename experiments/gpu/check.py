@@ -14,6 +14,7 @@ import benchmark
 import lp_baseline
 import numpy as np
 from adapters import select
+from adaptive import _primal, _propose, candidates
 from compare import cuts, fixed_costs
 from dispatch import SIZES, check, data
 from end_to_end import host_engine
@@ -450,6 +451,69 @@ def check_presolve():
     assert abs(plan.objective - (5 * 24 + (p * 5 + 5).sum() / len(d))) < 1e-6
 
 
+def check_adaptive():
+    # Include profiles with very different costs, demand extremes, long
+    # surplus periods, and errors if one scenario wraps into another.
+    rng = np.random.default_rng(93)
+    for zones, hours in ((2, 2), (3, 13), (8, 37), (10, 24)):
+        shape = 2 * zones, hours
+        d = rng.uniform(1.47, 8.5, shape)
+        p = rng.uniform(0, 5, shape)
+        d[0] = 1.47
+        d[-1] = 8.5
+        p[0] = 0.0
+        p[-1] = 5.0
+        hints, cuts, costs = _propose(d, p, zones, SIZES)
+        for scenario in range(2):
+            sl = slice(scenario * zones, (scenario + 1) * zones)
+            exact = linked_costs(d[sl], p[sl], SIZES, zones)
+            assert np.all(cuts[:, scenario] <= exact + 1e-6)
+            assert np.all(costs[:, scenario] >= exact - 1e-6)
+            problem = linked_matrices(d[sl], p[sl], zones)
+            for k, x in enumerate(hints[:, sl]):
+                primal = np.concatenate(
+                    (
+                        x[..., 0].ravel(),
+                        x[..., 1].ravel(),
+                        x[:, :-1, 2].ravel(),
+                        x[..., 4].ravel(),
+                    )
+                )
+                problem["bounds"][: zones * hours, 1] = k
+                check(problem, primal)
+                assert abs(problem["c"] @ primal - costs[k, scenario]) < 1e-6
+        bad = hints[3, :zones].copy()
+        bad[0, -1, 2] = 1
+        assert np.isnan(_primal(d[:zones], p[:zones], 3, bad))
+        exact = linked_costs(d, p, SIZES, zones)
+        for fee in (0.0, 2.1, 4.9, (exact[3] - exact[4]) / hours):
+            truth = exact + fee * hours * SIZES
+            keep, _ = candidates(d, p, fee, zones)
+            if fee > 0:
+                tied = set(SIZES[truth <= truth.min() + 1e-7])
+                assert tied.issubset(keep)
+            plan = plan_ring(d, p, fee, zones=zones, adaptive=True)
+            assert abs(plan.objective - truth.min()) < 1e-6
+            assert abs(plan.objective - truth[plan.capacity]) < 1e-6
+            assert plan.hourly["net_inflow"].abs().max() < 1e-6
+    # Check that a subset of plans maps to the right hints even when
+    # the LP refinement has to recover a solution from a useless iterate.
+    d, p = profiles(2, 24, zones=10)
+    keep, _ = candidates(d, p, 3.9, 10)
+    assert len(keep) < len(SIZES)
+    pipeline = FusedPipeline(None, 24, 10, 1)
+    shape = (1, len(keep), *d.shape)
+    empty = np.zeros((*shape, 4), np.float32), np.zeros(shape, np.float32)
+    with patch("split.steps", return_value=empty) as device_run:
+        k, value, _ = split_trial(
+            object(), pipeline, d, p, iterations=1, zones=10, adaptive=True, use_forest=False
+        )
+        np.testing.assert_array_equal(device_run.call_args.kwargs["plans"], keep)
+    truth = linked_costs(d, p, SIZES, zones=10) + 3.9 * 24 * SIZES
+    assert abs(value - truth[k]) < 1e-6
+    assert abs(value - truth.min()) < 1e-6
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O so assertions are active")
@@ -464,5 +528,6 @@ if __name__ == "__main__":
     check_split()
     check_hourly()
     check_presolve()
+    check_adaptive()
     check_reporting()
     print("Adapter selection, storage, bounds and linked dispatch checks passed.")

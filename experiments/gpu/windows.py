@@ -43,13 +43,13 @@ def proposals(pool, workers, d, p, states, links, keep, zones=ZONES):
         region = slice(s * zones, (s + 1) * zones)
         left = max(0, min(start - OVERLAP, hours - width))
         sl = slice(left, left + width)
-        state = states[k, region, sl]
+        state = states[k][region, sl]
         hint = np.concatenate(
             (
                 state[..., 0].ravel(),
                 state[..., 1].ravel(),
                 state[:, :-1, 2].ravel(),
-                links[k, region, sl].ravel(),
+                links[k][region, sl].ravel(),
             )
         )
         cost = template["c"].copy()

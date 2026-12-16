@@ -29,7 +29,13 @@ def arguments():
     parser.add_argument(
         "--cpu-only", action="store_true", help="Skip GPU enumeration, setup and execution"
     )
-    parser.add_argument("--presolve", action="store_true", help="Apply CPU capacity bounds")
+    methods = parser.add_mutually_exclusive_group()
+    methods.add_argument(
+        "--adaptive",
+        action="store_true",
+        help="Use inventory bounds. Refine surviving plans with the GPU when enabled.",
+    )
+    methods.add_argument("--presolve", action="store_true", help="Apply CPU capacity bounds")
     parser.add_argument(
         "--device",
         help="Require a GPU name substring, ignoring spaces and case.",
@@ -121,6 +127,7 @@ def run_case(args, device, pipeline, scenarios):
                     iterations=args.iterations,
                     fee=args.fee,
                     presolve=args.presolve,
+                    adaptive=args.adaptive,
                     workers=args.workers,
                     zones=args.zones,
                     use_forest=args.finish == "forest",
@@ -214,6 +221,7 @@ def main():
             "seed": args.seed,
             "fee": args.fee,
             "presolve": args.presolve,
+            "adaptive": args.adaptive,
             "repeats": args.repeat,
             "cpu_threads": nb.get_num_threads(),
             "finish_workers": args.workers,
@@ -226,6 +234,8 @@ def main():
         "sample_columns": ["screen", "finish", "total"],
         "cases": [],
     }
+    if args.adaptive:
+        print("Adaptive inventory screening. CPU uses inventory hints, GPU refines survivors.")
     print("First call excluded per case.")
     if args.kernel == "tiled":
         report["tile_schedule"] = tile_schedule(args.hours, args.iterations, args.zones)
