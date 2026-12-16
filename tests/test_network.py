@@ -79,3 +79,21 @@ def test_probabilities():
         st.Network(scenarios={"a": 1, "b": 0})
     with pytest.raises(ValueError, match="sum"):
         st.Network(scenarios={"a": 0.3, "b": 0.3})
+
+
+def test_boundary_rule_uses_resource_time_and_resets():
+    n = st.Network([0, 1])
+    n.add_process("delivery", outputs={"stock": st.Arrow(2, 1)})
+    n.add_process("load", inputs={"stock": 2}, times=[1])
+    n.set_balance("stock", "curtail", times=[2])
+    result = n.optimize()
+    assert result.balances["rule"].tolist() == ["conserve", "curtail"]
+    assert result.balances["curtailment"].tolist() == [0, 2]
+    n.set_balance("stock", "conserve", times=[2])
+    assert not n.resources["stock"].overrides
+    with pytest.raises(st.OptimizationError, match="stock"):
+        n.optimize()
+    n.set_balance("stock", "curtail")
+    assert n.resources["stock"].balance_at(1) == "curtail"
+    with pytest.raises(TypeError, match="Resource times"):
+        n.set_balance("stock", "conserve", times=[datetime(2025, 1, 1)])

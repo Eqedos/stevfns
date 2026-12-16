@@ -176,7 +176,7 @@ def compile_model(network: Network) -> Model:
             terms.setdefault((scenario, *edge.resource), []).append(signed)
         for resource, circle in graph.resource_nodes.items():
             key = (scenario, *resource)
-            rows.append(Row(key, circle.balance, tuple(terms[key])))
+            rows.append(Row(key, circle.balance_at(resource[1]), tuple(terms[key])))
 
     return Model(
         network.scenarios,

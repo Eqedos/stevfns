@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import Literal, TypeAlias
@@ -40,7 +40,8 @@ def schedule(start: Time, period: Delay, count: int) -> tuple[Time, ...]:
     if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
         raise ValueError("count must be a positive integer")
     _check_delay(period)
-    if period <= 0 if isinstance(period, int) else period <= timedelta(0):
+    positive = period > 0 if isinstance(period, int) else period > timedelta(0)
+    if not positive:
         raise ValueError("period must be positive")
     if isinstance(start, int) != isinstance(period, int):
         raise TypeError("Use integer offsets with ticks and timedelta offsets with datetimes")
@@ -60,12 +61,21 @@ class Resource:
     kind: str
     location: int
     balance: Balance
+    overrides: Mapping[Time, Balance] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
         _label(self.name)
         _label(self.kind)
-        if self.balance not in ("conserve", "curtail"):
+        if any(
+            rule not in ("conserve", "curtail")
+            for rule in (self.balance, *self.overrides.values())
+        ):
             raise ValueError("Expected balance='conserve' or 'curtail'")
+        object.__setattr__(self, "overrides", MappingProxyType(dict(self.overrides)))
+
+    def balance_at(self, time: Time) -> Balance:
+        """Resolve the policy at a resource endpoint, including boundary times."""
+        return self.overrides.get(time, self.balance)
 
 
 @dataclass(frozen=True, init=False)
