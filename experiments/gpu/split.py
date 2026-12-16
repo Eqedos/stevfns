@@ -1,0 +1,84 @@
+"""After screening, split the exact dispatch by scenario using one shared topology."""
+
+from concurrent.futures import ThreadPoolExecutor
+from time import perf_counter
+
+import numba as nb
+import numpy as np
+from compare import cuts
+from dispatch import FEE, SIZES
+from end_to_end import host_engine
+from gpu import setup, steps
+from linked import ZONES, bounds, linked_matrices, profiles
+from polish import polish
+
+
+def split_trial(
+    device, pipeline, d, p, pool=None, engine=None, iterations=1000, threshold=0.02, fee=FEE
+):
+    start = perf_counter()
+    if engine is None:
+        states, links = steps(device, pipeline, d, p, (iterations,), linked=True)
+    else:
+        states, links = engine(d, p, iterations)
+    lower, upper, schedule = bounds(d, p, states[0], links[0], return_schedule=True)
+    build = fee * d.shape[1] * SIZES
+    keep = SIZES[lower + build <= min(upper + build) + 1e-6]
+    mid = perf_counter()
+    template = linked_matrices(d[:ZONES], p[:ZONES])
+    scenarios = d.shape[0] // ZONES
+    columns = ZONES * d.shape[1]
+
+    def solve_job(job):
+        k, s = job
+        region = slice(s * ZONES, (s + 1) * ZONES)
+        # Shallow copy shares the read-only CSR topology.
+        problem = template.copy()
+        problem["b_eq"] = d[region].ravel()
+        problem["c"] = template["c"].copy()
+        problem["c"][:columns] = p[region].ravel() / ZONES
+        problem["bounds"] = template["bounds"].copy()
+        problem["bounds"][:columns, 1] = k
+        lam = states[0, k, region, :, 3].astype(float).ravel() / ZONES
+        primal = np.concatenate([block[k, region].ravel() for block in schedule])
+        return polish(problem, lam, threshold / ZONES, primal)[0]
+
+    jobs = [(k, s) for k in keep for s in range(scenarios)]
+    results = map(solve_job, jobs) if pool is None else pool.map(solve_job, jobs)
+    cost = np.asarray(list(results)).reshape(-1, scenarios).mean(axis=1)
+    pick = (cost + build[keep]).argmin()
+    end = perf_counter()
+    return keep[pick], cost[pick] + build[keep[pick]], (mid - start, end - mid, end - start)
+
+
+if __name__ == "__main__":
+    nb.set_num_threads(min(nb.get_num_threads(), 8))
+    device, pipeline = setup(168, ZONES)
+    for scenarios in (4, 16):
+        d, p = profiles(scenarios, 168)
+        k, target, _ = cuts(d, p, FEE, assemble=linked_matrices)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for workers in [None, pool]:
+                history = {"CPU": [], "GPU": []}
+                for rep in range(8):
+                    for name in ("CPU", "GPU") if rep % 2 else ("GPU", "CPU"):
+                        engine = host_engine if name == "CPU" else None
+                        choice, value, times = split_trial(
+                            device, pipeline, d, p, workers, engine
+                        )
+                        assert choice == k
+                        assert abs(value - target) < 1e-6
+                        if rep:
+                            history[name].append(times)
+                for name, records in history.items():
+                    print(
+                        scenarios,
+                        name,
+                        "threads",
+                        4 if workers else 1,
+                        "median screen / polish / total",
+                        np.median(records, axis=0),
+                        "range",
+                        np.min(records, axis=0)[2],
+                        np.max(records, axis=0)[2],
+                    )
