@@ -12,6 +12,8 @@ import numpy as np
 
 def topology(matrix):
     """Index the two ends of each column once, sharing them across jobs."""
+    if matrix.format != "csr" or not matrix.has_canonical_format:
+        raise ValueError("Expected a canonical CSR matrix")
     csc = matrix.tocsc()
     n = matrix.shape[0]
     first = csc.indptr[:-1]
@@ -36,18 +38,20 @@ def topology(matrix):
 
 
 @nb.njit(inline="always")
-def _edge(ends, row, col):
+def _edge(left, right, a, b, row):
     """Return the opposite node and the local and remote coefficients."""
-    left, right, a, b = ends
-    if left[col] == row:
-        return right[col], a[col], b[col]
-    return left[col], b[col], a[col]
+    # Pass scalars here. Repeatedly unpacking arrays inside the pivot loop
+    # adds shared Numba reference count updates on each edge visit.
+    if left == row:
+        return right, a, b
+    return left, b, a
 
 
 @nb.njit(cache=True)
 def _basis(graph, demand, cost, upper, hint, queue):
     """Grow trees from generators over approximately interior flows."""
     ptr, cols, ends = graph
+    left, right, u, v = ends
     n = len(demand)
     basic = np.full(n, -1)
     owner = np.full(len(cost), -1)
@@ -82,7 +86,7 @@ def _basis(graph, demand, cost, upper, hint, queue):
                 col = cols[pos]
                 if col < 2 * n or not 1e-5 < hint[col] < upper[col] - 1e-5:
                     continue
-                other, a, b = _edge(ends, row, col)
+                other, a, b = _edge(left[col], right[col], u[col], v[col], row)
                 if basic[other] >= 0:
                     continue
                 basic[other] = col
@@ -95,21 +99,20 @@ def _basis(graph, demand, cost, upper, hint, queue):
     # leaves to roots. The resulting point can still violate box bounds.
     x = np.zeros_like(cost)
     rhs = demand.copy()
-    left, right, a, b = ends
     for col in range(len(cost)):
         if owner[col] >= 0:
             continue
         i, j = left[col], right[col]
-        reduced = cost[col] - a[col] * price[i] - b[col] * price[j]
+        reduced = cost[col] - u[col] * price[i] - v[col] * price[j]
         if reduced < -1e-12 or (abs(reduced) <= 1e-12 and hint[col] > 0.5 * upper[col]):
             x[col] = upper[col]
-            rhs[i] -= a[col] * x[col]
+            rhs[i] -= u[col] * x[col]
             if j < n:
-                rhs[j] -= b[col] * x[col]
+                rhs[j] -= v[col] * x[col]
     for index in range(n - 1, -1, -1):
         row = queue[index]
         col = basic[row]
-        parent, local, remote = _edge(ends, row, col)
+        parent, local, remote = _edge(left[col], right[col], u[col], v[col], row)
         x[col] = rhs[row] / local
         if parent < n:
             rhs[parent] -= remote * x[col]
@@ -119,6 +122,7 @@ def _basis(graph, demand, cost, upper, hint, queue):
 @nb.njit(cache=True, nogil=True)
 def _solve(graph, demand, cost, upper, hint, limit):
     ptr, cols, ends = graph
+    left, right, u, v = ends
     n = len(demand)
     queue = np.empty(n, np.int64)
     direction = np.zeros(n + 1)
@@ -135,7 +139,9 @@ def _solve(graph, demand, cost, upper, hint, limit):
             return None
         limit -= 1
         feasible = 0
-        parent, local, remote = _edge(ends, row, leaving)
+        parent, local, remote = _edge(
+            left[leaving], right[leaving], u[leaving], v[leaving], row
+        )
         target = 0.0 if x[leaving] < 0 else upper[leaving]
         delta = target - x[leaving]
 
@@ -151,7 +157,7 @@ def _solve(graph, demand, cost, upper, hint, limit):
                 col = cols[pos]
                 child = owner[col]
                 if child >= 0 and child != node:
-                    _, a, b = _edge(ends, node, col)
+                    _, a, b = _edge(left[col], right[col], u[col], v[col], node)
                     direction[child] = -direction[node] * a / b
                     if direction[child] == 0 or not np.isfinite(direction[child]):
                         return None
@@ -168,7 +174,7 @@ def _solve(graph, demand, cost, upper, hint, limit):
                 col = cols[pos]
                 if owner[col] >= 0 or upper[col] == 0:
                     continue
-                other, a, b = _edge(ends, node, col)
+                other, a, b = _edge(left[col], right[col], u[col], v[col], node)
                 slope = a * direction[node] + b * direction[other]
                 if (x[col] == 0 and slope >= -1e-10) or (x[col] != 0 and slope <= 1e-10):
                     continue
@@ -178,7 +184,7 @@ def _solve(graph, demand, cost, upper, hint, limit):
                     ratio, entering, anchor = step, col, node
         if entering < 0:
             return None
-        other, _, _ = _edge(ends, anchor, entering)
+        other, _, _ = _edge(left[entering], right[entering], u[entering], v[entering], anchor)
         if direction[other] != 0:
             # A gain cycle is a possible LP basis but is not a tree.
             return None
@@ -199,17 +205,50 @@ def _solve(graph, demand, cost, upper, hint, limit):
             owner[col] = node
             if node == row:
                 break
-            node, _, _ = _edge(ends, node, old)
+            node, _, _ = _edge(left[old], right[old], u[old], v[old], node)
             col = old
         for side in range(2):
             node = row if side == 0 else parent
             change = -delta * (local if side == 0 else remote)
             while node < n:
                 col = basic[node]
-                node, a, b = _edge(ends, node, col)
+                node, a, b = _edge(left[col], right[col], u[col], v[col], node)
                 x[col] += change / a
                 change = -change * b / a
     return x, price[:n]
+
+
+@nb.njit(cache=True)
+def _certify(matrix, rhs, cost, upper, x, price):
+    """Recompute all residuals and reduced costs from the original CSR rows."""
+    ptr, cols, data = matrix
+    reduced = cost.copy()
+    dual = 0.0
+    for row in range(len(rhs)):
+        balance = 0.0
+        for pos in range(ptr[row], ptr[row + 1]):
+            col = cols[pos]
+            balance += data[pos] * x[col]
+            reduced[col] -= data[pos] * price[row]
+        if not abs(balance - rhs[row]) < 1e-6:
+            return None
+        dual += price[row] * rhs[row]
+    value = 0.0
+    for col in range(len(cost)):
+        if not (x[col] > -1e-6 and x[col] - upper[col] < 1e-6):
+            return None
+        value += cost[col] * x[col]
+        dual += min(reduced[col], 0.0) * upper[col]
+    return value if abs(value - dual) < 1e-6 else None
+
+
+@nb.njit(cache=True, nogil=True)
+def _checked_solve(graph, matrix, rhs, cost, upper, hint, limit):
+    result = _solve(graph, rhs, cost, upper, hint, limit)
+    if result is None:
+        return None
+    x, price = result
+    return _certify(matrix, rhs, cost, upper, x, price)
 
 
 def finish(problem, graph, hint, limit=None):
@@ -218,22 +257,16 @@ def finish(problem, graph, hint, limit=None):
     matrix = problem["A_eq"]
     cost = problem["c"]
     upper = problem["bounds"][:, 1]
-    if hint.shape != cost.shape or not np.all(problem["bounds"][:, 0] == 0):
+    if (
+        matrix.shape != (len(rhs), len(cost))
+        or matrix.indptr is not graph[0]
+        or matrix.indices is not graph[1]
+        or hint.shape != cost.shape
+        or upper.shape != cost.shape
+        or not np.all(problem["bounds"][:, 0] == 0)
+    ):
         raise ValueError("Expected one hint per variable and zero lower bounds")
     if limit is None:
         limit = 2 * len(rhs)
-    result = _solve(graph, rhs, cost, upper, hint, limit)
-    if result is None:
-        return None
-    x, price = result
-    value = cost @ x
-    reduced = cost - matrix.T @ price
-    dual = rhs @ price + np.minimum(0, reduced) @ upper
-    if (
-        abs(value - dual) < 1e-6
-        and np.max(abs(matrix @ x - rhs)) < 1e-6
-        and np.min(x) > -1e-6
-        and np.max(x - upper) < 1e-6
-    ):
-        return value
-    return None
+    csr = matrix.indptr, matrix.indices, matrix.data
+    return _checked_solve(graph, csr, rhs, cost, upper, hint, limit)

@@ -14,7 +14,7 @@ from adapters import select
 from compare import cuts, fixed_costs
 from dispatch import SIZES, data
 from fast_bounds import fast_bounds
-from forest import finish, topology
+from forest import _certify, finish, topology
 from gpu import supports_fusion
 from linked import ZONES, bounds, linked_costs, linked_matrices, profiles
 from screen import screen
@@ -121,6 +121,8 @@ def check_forest():
     exact = linked_costs(d, p, SIZES)
     problem = linked_matrices(d, p)
     graph = topology(problem["A_eq"])
+    with np.testing.assert_raises(ValueError):
+        topology(problem["A_eq"].tocsc())
     hint = np.zeros_like(problem["c"], dtype=np.float32)
     for k in (0, 2, 3):
         problem["bounds"][: d.size, 1] = k
@@ -145,6 +147,22 @@ def check_forest():
         assert abs(value - costs[k]) < 1e-6
 
 
+def check_certificate():
+    # One demand row, two generators. Change just one condition at a time.
+    csr = np.array([0, 2]), np.array([0, 1]), np.ones(2)
+    problem = (csr, np.array([1.0]), np.array([1.0, 5.0]), np.ones(2))
+    price = np.array([1.0])
+    x = np.array([1.0, 0.0])
+    assert _certify(*problem, x, price) == 1.0
+    assert _certify(*problem, x, np.array([0.0])) is None  # dual gap
+    assert _certify(*problem, np.array([0.0, 1.0]), price) is None  # expensive
+    assert _certify(*problem, np.array([0.5, 0.1]), price) is None  # demand
+    assert _certify(*problem, x, np.array([np.nan])) is None
+    assert _certify(*problem, np.array([np.nan, 0.0]), price) is None
+    # Equal unit costs allow zero gap and exact balance outside the box.
+    assert _certify(csr, price, np.ones(2), np.ones(2), np.array([2.0, -1.0]), price) is None
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O so assertions are active")
@@ -152,5 +170,6 @@ if __name__ == "__main__":
     check_models()
     check_bounds()
     check_forest()
+    check_certificate()
     check_reporting()
     print("Adapter selection, storage, bounds and linked dispatch checks passed.")
