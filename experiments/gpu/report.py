@@ -38,8 +38,11 @@ def load(path):
 def compare(reference, run):
     if not run.get("gpu") or not reference.get("gpu"):
         raise ValueError("GPU comparisons require a GPU run in both reports")
-    for name, value in reference["settings"].items():
-        if run["settings"][name] != value:
+    # Reports before the fee option used a fixed investment cost.
+    expected = {"fee": 3.9, **reference["settings"]}
+    actual = {"fee": 3.9, **run["settings"]}
+    for name, value in expected.items():
+        if actual.get(name) != value:
             raise ValueError(f"Nonmatching setting {name}. Run with the reference defaults.")
     print(f"Reference: {reference['gpu']['device']} ({reference['gpu']['backend_type']})")
     print(f"New run:   {run['gpu']['device']} ({run['gpu']['backend_type']})")

@@ -67,6 +67,8 @@ def check_reporting():
             "8",
             "--iterations",
             "10",
+            "--fee",
+            "4.1",
             "--repeat",
             "1",
             "--output",
@@ -81,7 +83,9 @@ def check_reporting():
             enumerate_gpu.assert_not_called()
         report = json.loads(output.read_text(encoding="utf-8"))
         assert report["gpu"] is None
+        assert report["settings"]["fee"] == 4.1
         case = report["cases"][0]
+        assert case["reference"]["choice"] == 0
         assert "gpu" not in case
         assert "speedups" not in case
         assert len(case["cpu"]["samples_s"]) == 1

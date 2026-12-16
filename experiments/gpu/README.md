@@ -204,6 +204,10 @@ discards one warm-up and matches the report's repetition count. Every
 trial must match its choice and objective within `1e-6`. A speed ratio
 against this master reflects both algorithms and hardware. Compare the
 two paths in `benchmark.py` to isolate the benefit of GPU screening.
+Vary the investment cost with `benchmark.py --fee 4.1` or `--fee 3.7`.
+The LP comparison reads the fee from that report, with 3.9 as the
+historical value for older reports. Compare first calls separately
+when the application only solves once.
 
 ## Other experiments
 

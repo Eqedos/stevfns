@@ -44,12 +44,15 @@ def arguments():
     parser.add_argument("--threads", type=int, default=8, help="CPU PDHG workers")
     parser.add_argument("--workers", type=int, default=4, help="Parallel dispatch LP workers")
     parser.add_argument("--seed", type=int, default=23)
+    parser.add_argument("--fee", type=float, default=FEE, help="Investment cost per unit-hour")
     parser.add_argument("--output", type=Path, help="New JSON file (never overwrites)")
     args = parser.parse_args()
     if min(*args.scenarios, args.repeat, args.threads, args.workers, args.iterations) < 1:
         parser.error("Scenarios, repetitions, threads, workers and iterations must be positive")
     if args.seed < 0 or args.hours < 2:
         parser.error("Use a nonnegative seed and at least two hours")
+    if not np.isfinite(args.fee) or args.fee < 0:
+        parser.error("Use a finite nonnegative investment cost")
     if len(set(args.scenarios)) != len(args.scenarios):
         parser.error("Pass distinct scenario counts")
     if args.cpu_only:
@@ -83,7 +86,7 @@ def run_case(args, device, pipeline, scenarios):
     # Compare to an independent FP64 master with warm-started LP cuts.
     d, p = profiles(scenarios, args.hours, args.seed)
     t = perf_counter()
-    winner, target, path = cuts(d, p, FEE, assemble=linked_matrices)
+    winner, target, path = cuts(d, p, args.fee, assemble=linked_matrices)
     reference_s = perf_counter() - t
     first = {}
     paths = ("CPU",) if args.cpu_only else ("CPU", "GPU")
@@ -99,6 +102,7 @@ def run_case(args, device, pipeline, scenarios):
                     pool,
                     host_engine if name == "CPU" else None,
                     iterations=args.iterations,
+                    fee=args.fee,
                     use_forest=args.finish == "forest",
                 )
                 k, value, times = result
@@ -188,6 +192,7 @@ def main():
         "settings": {
             "hours": args.hours,
             "seed": args.seed,
+            "fee": args.fee,
             "repeats": args.repeat,
             "cpu_threads": nb.get_num_threads(),
             "finish_workers": args.workers,
