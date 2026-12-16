@@ -18,9 +18,9 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "cvxpy>=1.7,<2",
+    "cvxpy>=1.7.1,<2",
     "numpy>=2",
-    "pandas>=2.2",
+    "pandas>=2.2.2",
     "scipy>=1.13",
 ]
 
