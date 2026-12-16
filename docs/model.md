@@ -86,6 +86,13 @@ constant or a `Parameter` callback taking the process time and scenario
 name. The callback should return a finite real number and be deterministic.
 The compiler resolves a parameter once per occurrence per scenario.
 
+Repeated calls to `compile()` or `optimize()` on one network reuse its
+expanded columns, row positions and static rules. Each call reads the
+current parameter values, so you can update the source data between
+solves. Editing the network invalidates the layout automatically. Earlier
+models and results retain their original inputs. The network keeps its
+layout in memory until you edit or release it.
+
 Quantities are per occurrence. For a two-hour dispatch with power measured
 in MW, multiply by two hours to obtain MWh before balancing against MWh
 or applying an energy price. Use consistent units for all arrows at each

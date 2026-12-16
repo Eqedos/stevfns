@@ -15,7 +15,9 @@ Operation: TypeAlias = Literal["add", "mul", "square", "abs", "sqrt", "max"]
 
 
 def _number(value: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, Real):
+    if not isinstance(value, float) and (
+        isinstance(value, bool) or not isinstance(value, Real)
+    ):
         raise TypeError(f"Expected a real number, got {value!r}")
     if not math.isfinite(value):
         raise ValueError(f"Expected a finite number, got {value!r}")

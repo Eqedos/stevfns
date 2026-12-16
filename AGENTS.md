@@ -21,6 +21,8 @@
 
 - Keep process definitions solver-independent. A state name is local to one
   process occurrence. Infer components from cost, limits and all arrow rules.
+- Invalidate the compiled layout on every network edit. Bind callback values
+  afresh on each compile and leave earlier model and result snapshots intact.
 - Period spaces occurrences. Arrow delay is destination minus source. Resolve
   inputs at t - delay and outputs at t + delay, including negative delays.
   Never discard a resource endpoint because it falls outside the schedule.
