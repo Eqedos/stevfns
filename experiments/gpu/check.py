@@ -22,6 +22,9 @@ from linked import ZONES, bounds, linked_costs, linked_matrices, profiles
 from screen import screen
 from split import split_trial
 from storage import inventory_dp
+from validate import build
+
+import stevfns as st
 
 
 def check_adapters():
@@ -101,6 +104,14 @@ def check_models():
     k, value, _ = cuts(d, p, 3.9, assemble=linked_matrices)
     assert abs(table[k] - table.min()) < 1e-6
     assert abs(value - table.min()) < 1e-6
+    # Check the sparse LP against a separately assembled STEVFNs model
+    # with a shared integer capacity and explicit per-zone resource rows.
+    model = build(d, p, 3.9)
+    result = model.optimize(backend=st.SciPyBackend(mip_rel_gap=1e-9))
+    assert abs(result.objective - value) < 1e-6
+    assert result.max_violation < 1e-6
+    with np.testing.assert_raises(ValueError):
+        linked_matrices(d[:-1], p[:-1])
 
 
 def check_bounds():

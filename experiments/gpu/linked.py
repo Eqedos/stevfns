@@ -5,7 +5,7 @@ from time import perf_counter
 import numpy as np
 import scipy.optimize as opt
 import scipy.sparse as sp
-from dispatch import ETA, SIZES, check, matrices
+from dispatch import ETA, SIZES, check
 from gpu import setup, steps
 from screen import repair
 
@@ -36,18 +36,42 @@ def neighbor(x, direction):
 
 def linked_matrices(d, p):
     """One block of the linked dispatch LP per scenario, sharing no dispatch variables."""
-    m = d.shape[0]
+    m, hours = d.shape
+    if not m or m % ZONES or hours < 2 or p.shape != d.shape:
+        raise ValueError("Expected complete rings with matching demand and prices")
     n = d.size
-    problem = matrices(d, p[0])
-    problem["c"][:n] = p.ravel() / m
-    problem["c"] = np.r_[problem["c"], np.full(n, 0.02 / m)]
-    problem["bounds"] = np.vstack([problem["bounds"], np.tile([0.0, 1.5], (n, 1))])
-    source = neighbor(np.arange(n).reshape(d.shape), 1).ravel()
-    transport = sp.csr_matrix(
-        (np.full(n, 0.98), (np.arange(n), source)), shape=(n, n)
-    ) - sp.eye(n)
-    problem["A_eq"] = sp.hstack([problem["A_eq"], transport], format="csr")
-    return problem
+    # Contiguous blocks of base generation, backup, stock and transfer.
+    # Each zone has one fewer stock column than balance rows.
+    cost = np.zeros(4 * n - m)
+    cost[:n] = p.ravel() / m
+    cost[n : 2 * n] = 5.0 / m
+    cost[-n:] = 0.02 / m
+    box = np.zeros((len(cost), 2))
+    box[:n, 1] = 5.0
+    box[n : 2 * n, 1] = 10.0
+    box[2 * n : -n, 1] = 15.0
+    box[-n:, 1] = 1.5
+
+    # Assemble both ends of each arc directly. Storage stays in the same
+    # zone, transfers wrap around the ring within the same scenario.
+    nodes = np.arange(n, dtype=np.int32)
+    grid = nodes.reshape(d.shape)
+    stock = np.arange(2 * n, 3 * n - m, dtype=np.int32)
+    transfer = nodes + 3 * n - m
+    rows = np.concatenate(
+        (
+            nodes,
+            nodes,
+            grid[:, :-1].ravel(),
+            grid[:, 1:].ravel(),
+            nodes,
+            neighbor(grid, -1).ravel(),
+        )
+    )
+    cols = np.concatenate((nodes, nodes + n, stock, stock, transfer, transfer))
+    data = np.repeat([1.0, -1.0, ETA, -1.0, 0.98], [2 * n, n - m, n - m, n, n])
+    matrix = sp.csr_matrix((data, (rows, cols)), shape=(n, len(cost)))
+    return {"c": cost, "bounds": box, "A_eq": matrix, "b_eq": d.ravel()}
 
 
 def linked_costs(d, p, plans):
