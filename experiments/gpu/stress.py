@@ -1,0 +1,47 @@
+"""Check both devices and the parallel finish, including fees that create ties."""
+
+from concurrent.futures import ThreadPoolExecutor
+
+import numba as nb
+import numpy as np
+from dispatch import SIZES
+from end_to_end import host_engine
+from gpu import setup
+from linked import ZONES, linked_costs, profiles
+from split import split_trial
+
+
+def run():
+    nb.set_num_threads(min(nb.get_num_threads(), 8))
+    device, pipeline = setup(168, ZONES)
+    summary = {"CPU": [], "GPU": []}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for seed in range(24, 36):
+            d, p = profiles(4, 168, seed)
+            values = linked_costs(d, p, SIZES)
+            tie = (values[3] - values[4]) / 168
+            for fee in (3.9, 3.7, 4.1, tie):
+                exact = values + fee * 168 * SIZES
+                report = []
+                for name in ("CPU", "GPU") if seed % 2 else ("GPU", "CPU"):
+                    engine = host_engine if name == "CPU" else None
+                    k, cost, times = split_trial(device, pipeline, d, p, pool, engine, fee=fee)
+                    error = max(abs(cost - min(exact)), abs(cost - exact[k]))
+                    assert error < 1e-6
+                    report.append((name, int(k), round(times[-1], 4)))
+                    summary[name].append((error, times[-1]))
+                print(seed, round(fee, 5), report)
+    for name, runs in summary.items():
+        gap, times = np.array(runs).T
+        print(
+            name,
+            len(times),
+            "max absolute error",
+            max(gap),
+            "seconds quantiles",
+            np.quantile(times, [0.1, 0.5, 0.9]),
+        )
+
+
+if __name__ == "__main__":
+    run()
