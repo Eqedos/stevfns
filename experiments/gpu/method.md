@@ -83,7 +83,10 @@ See [validate.py](validate.py) for the same construction with the public API.
    the full primal-dual gap. Restore incorrectly fixed variables and retry,
    up to the full LP if needed.
 6. **Split.** With $k$ fixed, each complete scenario is independent.
-   [split.py](split.py) reuses one topology across four CPU workers.
+   [split.py](split.py) shares the sparse topology across CPU workers.
+   [layout.py](layout.py) caches read-only coefficients by zone and hour
+   counts, and variable bounds by capacity. First calls include filling
+   the cache. Every solve reloads demand and prices and starts fresh bases.
    On long horizons with spare workers, [windows.py](windows.py) solves
    overlapping sections in parallel to propose flows and prices. Each
    section includes at least 512 core hours before rounding, with 120

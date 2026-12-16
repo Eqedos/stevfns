@@ -1,8 +1,9 @@
 """Generate provisional dispatches in parallel for long storage chains."""
 
 import numpy as np
-from forest import _solve, topology
-from linked import ZONES, linked_matrices
+from forest import _solve
+from layout import boxes, layout
+from linked import ZONES
 
 # Window length and overlap are performance choices. The full-horizon
 # certificate in forest.finish is required even when all window LPs solve.
@@ -30,13 +31,10 @@ def proposals(pool, workers, d, p, states, links, keep, zones=ZONES):
         return {}
     core = (hours + parts - 1) // parts
     width = core + 2 * OVERLAP
-    template = linked_matrices(d[:zones, :width], p[:zones, :width], zones)
-    graph = topology(template["A_eq"])
+    template = layout(zones, width)
+    graph = template.graph
     n = zones * width
-    bounds = {}
-    for k in keep:
-        bounds[k] = template["bounds"][:, 1].copy()
-        bounds[k][:n] = k
+    bounds = {k: boxes(zones, width, k)[:, 1] for k in keep}
 
     def solve(job):
         k, s, start = job
@@ -52,7 +50,7 @@ def proposals(pool, workers, d, p, states, links, keep, zones=ZONES):
                 links[k][region, sl].ravel(),
             )
         )
-        cost = template["c"].copy()
+        cost = template.cost.copy()
         cost[:n] = p[region, sl].ravel() / zones
         answer = _solve(graph, d[region, sl].ravel(), cost, bounds[k], hint, 2 * n)
         return left, answer
