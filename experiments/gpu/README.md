@@ -92,6 +92,38 @@ computer. A comparison to the laptop also reflects different CPUs, memory,
 drivers and thermals. Keep the machine idle during measurements. Report
 the processor model alongside the JSON if the OS exposes only a family ID.
 
+## Get a complete operating schedule
+
+[solve_ring](ring.py) returns a standard `stevfns.Result` for the
+eight-zone model, including states, flows, costs and balances. Use a
+pair of arrays of shape `(scenarios * 8, hours)`, with contiguous groups
+of eight zones per scenario. The repair assumes demands in `[1.47, 8.5]`,
+base prices in `[0, 5]` and a nonnegative investment fee. These limits
+allow the backup generator to serve any load after clipping transfers.
+
+From the repository root on Linux, use the following for the 9070 XT.
+
+```sh
+STEVFNS_GPU="9070 XT" STEVFNS_BACKEND=Vulkan PYTHONPATH=experiments/gpu uv run --locked --group gpu python - <<'PY'
+from gpu import setup
+from linked import profiles, ZONES
+from ring import solve_ring
+
+demand, price = profiles(4, 168)
+device, pipeline = setup(168, ZONES, fused_iterations=1000)
+result = solve_ring(demand, price, device=device, pipeline=pipeline)
+print(result.objective, result.max_violation)
+print(result.states.xs("invest", level="process"))
+print(result.balances.head())
+PY
+```
+
+For CPU screening, skip setup and call `solve_ring(demand, price)`.
+Both paths map the winning FP64 schedule back into STEVFNs column order,
+check the full integer model and compare its objective with the solver.
+Building this model and its labelled tables costs extra time outside
+the array benchmark. This experiment supports the ring topology only.
+
 ## Optional scaling and validation
 
 A larger run tests whether more scenarios amortize device overhead. The

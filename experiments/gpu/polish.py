@@ -9,7 +9,7 @@ from gpu import setup, steps
 from linked import ZONES, bounds, linked_costs, linked_matrices, profiles
 
 
-def polish(problem, guess, threshold, primal=None):
+def polish(problem, guess, threshold, primal=None, *, out=None):
     """Try fixing variables, then verify primal and dual bounds on the full LP."""
     c, a, rhs, box = (problem[k] for k in ("c", "A_eq", "b_eq", "bounds"))
     assert (box[:, 0] == 0).all()
@@ -42,6 +42,8 @@ def polish(problem, guess, threshold, primal=None):
         dual = rhs @ y + np.minimum(reduced, 0) @ upper
         if abs(value - dual) < 1e-6:
             check(problem, x)
+            if out is not None:
+                out[:] = x
             return value, initial_free, int(active.sum()), attempt + 1, abs(value - dual)
         # Restore columns with a reduced cost contradicting the proposed fixing.
         active |= reduced * shifted < 0

@@ -14,12 +14,13 @@ import lp_baseline
 import numpy as np
 from adapters import select
 from compare import cuts, fixed_costs
-from dispatch import SIZES, data
+from dispatch import SIZES, check, data
 from end_to_end import host_engine
 from fast_bounds import fast_bounds
 from forest import _certify, finish, topology
 from gpu import supports_fusion
 from linked import ZONES, bounds, linked_costs, linked_matrices, profiles
+from ring import solve_ring
 from screen import screen
 from split import split_trial
 from storage import inventory_dp
@@ -120,6 +121,14 @@ def check_models():
     result = model.optimize(backend=st.SciPyBackend(mip_rel_gap=1e-9))
     assert abs(result.objective - value) < 1e-6
     assert result.max_violation < 1e-6
+    labelled = solve_ring(d, p)
+    assert labelled.solution.solver == "ring-cpu"
+    assert abs(labelled.objective - value) < 1e-6
+    assert labelled.max_violation < 1e-6
+    assert labelled.states.index.equals(result.states.index)
+    assert labelled.flows.index.equals(result.flows.index)
+    assert labelled.balances.index.equals(result.balances.index)
+    assert (labelled.states.xs("invest", level="process")["value"] == k).all()
     with ThreadPoolExecutor(max_workers=2) as pool:
         choice, cost, history = lp_baseline.plan(d, p, pool)
     assert choice == k
@@ -127,6 +136,12 @@ def check_models():
     assert len(set(history)) == len(history)
     with np.testing.assert_raises(ValueError):
         linked_matrices(d[:-1], p[:-1])
+    with np.testing.assert_raises(ValueError):
+        solve_ring(d[:-1], p[:-1])
+    with np.testing.assert_raises(ValueError):
+        solve_ring(d, p, device=object())
+    with np.testing.assert_raises(ValueError):
+        solve_ring(d, np.full_like(p, np.nan))
 
 
 def check_bounds():
@@ -169,7 +184,11 @@ def check_forest():
         return np.zeros((*shape, 4), np.float32), np.zeros(shape, np.float32)
 
     for fee in (0.0, 3.9, (exact[3] - exact[4]) / 24):
-        k, value, _ = split_trial(None, None, d, p, engine=zeros, fee=fee)
+        out = np.full((1, len(hint)), np.nan)
+        k, value, _ = split_trial(None, None, d, p, engine=zeros, fee=fee, dispatch_out=out)
+        problem["bounds"][: d.size, 1] = k
+        check(problem, out[0])
+        assert abs(problem["c"] @ out[0] - exact[k]) < 1e-6
         costs = exact + fee * 24 * SIZES
         assert abs(value - costs.min()) < 1e-6
         assert abs(value - costs[k]) < 1e-6
@@ -207,9 +226,26 @@ def check_split():
             for fee in (3.9, (values[3] - values[4]) / hours):
                 exact = values + fee * hours * SIZES
                 for forest in (False, True):
+                    out = np.full((3, ZONES * (4 * hours - 1)), np.nan)
                     k, value, _ = split_trial(
-                        None, None, d, p, pool, replay, fee=fee, use_forest=forest
+                        None,
+                        None,
+                        d,
+                        p,
+                        pool,
+                        replay,
+                        fee=fee,
+                        use_forest=forest,
+                        dispatch_out=out,
                     )
+                    operating = []
+                    for s, x in enumerate(out):
+                        region = slice(s * ZONES, (s + 1) * ZONES)
+                        problem = linked_matrices(d[region], p[region])
+                        problem["bounds"][: ZONES * hours, 1] = k
+                        check(problem, x)
+                        operating.append(problem["c"] @ x)
+                    assert abs(np.mean(operating) - values[k]) < 1e-6
                     assert abs(value - exact[k]) < 1e-6
                     assert abs(value - exact.min()) < 1e-6
 

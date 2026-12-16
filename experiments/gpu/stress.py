@@ -8,6 +8,7 @@ from dispatch import SIZES
 from end_to_end import host_engine
 from gpu import setup, steps
 from linked import ZONES, linked_costs, profiles
+from ring import solve_ring
 from split import split_trial
 
 
@@ -37,6 +38,12 @@ def run():
             d, p = profiles(4, 168, seed)
             values = linked_costs(d, p, SIZES)
             tie = (values[3] - values[4]) / 168
+            if seed == 24:
+                result = solve_ring(d, p, device=device, pipeline=pipeline)
+                exact = values + 3.9 * 168 * SIZES
+                assert abs(result.objective - min(exact)) < 1e-6
+                assert result.max_violation < 1e-6
+                print("Labelled GPU result", result.objective, result.max_violation)
             for fee in (3.9, 3.7, 4.1, tie):
                 exact = values + fee * 168 * SIZES
                 report = []
