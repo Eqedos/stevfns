@@ -36,6 +36,7 @@ from scipy.optimize import linprog
 from screen import screen
 from split import split_trial
 from storage import inventory_dp
+from transfer import postpone
 from validate import build
 from windows import proposals
 
@@ -332,6 +333,30 @@ def check_certificate():
     assert _certify(csr, price, np.ones(2), np.ones(2), np.array([2.0, -1.0]), price) is None
 
 
+def check_transfers():
+    # A later line can make room by deferring another transfer. Cross
+    # the last-to-first zone boundary and preserve every original row.
+    for zones, hours in ((2, 2), (3, 17), (8, 168), (10, 24)):
+        d, p = profiles(1, hours, zones=zones)
+        lp = linked_matrices(d, p, zones)
+        rng = np.random.default_rng(40)
+        upper = lp["bounds"][:, 1]
+        x = rng.uniform(0, upper)
+        n = d.size
+        x[2 * n : -n] = 7.0
+        x[-hours:] = 1.5
+        x[-1] = 0.0
+        old = x.copy()
+        postpone(x, zones, hours, 2)
+        np.testing.assert_array_equal(x[: 2 * n], old[: 2 * n])
+        np.testing.assert_allclose(lp["A_eq"] @ x, lp["A_eq"] @ old, atol=1e-12, rtol=0)
+        assert np.all(x >= -1e-12)
+        assert np.all(x <= upper + 1e-12)
+        assert x[-hours] < old[-hours]
+        assert x[-1] > old[-1]
+        assert lp["c"] @ x < lp["c"] @ old
+
+
 def check_layout():
     template = layout(10, 24)
     assert layout(10, 24) is template
@@ -577,6 +602,7 @@ if __name__ == "__main__":
     check_bounds()
     check_forest()
     check_certificate()
+    check_transfers()
     check_layout()
     check_windows()
     check_split()

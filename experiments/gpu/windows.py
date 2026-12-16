@@ -4,6 +4,7 @@ import numpy as np
 from forest import PIVOTS_PER_NODE, _solve
 from layout import boxes, layout
 from linked import ZONES
+from transfer import postpone
 
 # Window length and overlap are performance choices. The full-horizon
 # certificate in forest.finish is required even when all window LPs solve.
@@ -50,6 +51,7 @@ def proposals(pool, workers, d, p, states, links, keep, zones=ZONES):
                 links[k][region, sl].ravel(),
             )
         )
+        postpone(hint, zones, width, 2 if k == 5 else 1)
         cost = template.cost.copy()
         cost[:n] = p[region, sl].ravel() / zones
         answer = _solve(
