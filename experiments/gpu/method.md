@@ -27,7 +27,14 @@ See [validate.py](validate.py) for the same construction with the public API.
 ## How the algorithm works
 
 1. **Screen.** Run primal–dual hybrid gradient on all six fixed plans.
-   The [shader](linked.wgsl) updates one plan, scenario, zone and hour per
+   The [fused shader](fused.wgsl) gives each plan and scenario its own
+   workgroup. One invocation holds all zones at an hour, so transfers
+   stay local. The group shares prices before the primal update and
+   extrapolated stock before the dual update. Separate arrays let each
+   phase finish reading its neighbours before the next overwrite. At
+   168 hours this uses 10,752 bytes of shared memory. All iterations
+   run in one dispatch, followed by one readback.
+   The [step shader](linked.wgsl) updates one plan, scenario, zone and hour per
    invocation. It reads the previous iterate, including neighbours in time
    and space, then writes to another buffer. Recomputing two nearby flows
    avoids a separate balance dispatch. There is no time-stepping loop inside

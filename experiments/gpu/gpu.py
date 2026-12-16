@@ -1,6 +1,7 @@
 """Time complete GPU screening passes and check bounds against HiGHS."""
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 
@@ -14,7 +15,58 @@ from screen import price_bounds, repair, screen
 CHECKS = (10, 30, 100, 200, 300)
 
 
-def setup(hours, zones=1, adapter=None):
+# WebGPU's default limits allow 256 invocations and 16 KiB of shared memory.
+# Two f32 arrays hold one value per zone and hour.
+def supports_fusion(hours, zones):
+    return zones > 1 and 1 <= hours <= 256 and 8 * hours * zones <= 16384
+
+
+@dataclass(frozen=True)
+class FusedPipeline:
+    pipeline: wgpu.GPUComputePipeline
+    hours: int
+    zones: int
+    iterations: int
+
+    def run(self, device, demand, price):
+        rows, hours = demand.shape
+        if hours != self.hours or rows % self.zones or demand.shape != price.shape:
+            raise ValueError("Expected matching profiles with complete rings of zones")
+        packed = np.stack((demand, price), axis=-1, dtype=np.float32)
+        usage = wgpu.BufferUsage
+        profiles = device.create_buffer_with_data(data=packed, usage=usage.STORAGE)
+        # Five tightly packed scalars per lane, read back in one synchronization.
+        result = device.create_buffer(
+            size=demand.size * len(SIZES) * 20, usage=usage.STORAGE | usage.COPY_SRC
+        )
+        try:
+            group = device.create_bind_group(
+                layout=self.pipeline.get_bind_group_layout(0),
+                entries=[
+                    {"binding": 0, "resource": {"buffer": profiles}},
+                    {"binding": 1, "resource": {"buffer": result}},
+                ],
+            )
+            encoder = device.create_command_encoder()
+            compute = encoder.begin_compute_pass()
+            compute.set_pipeline(self.pipeline)
+            compute.set_bind_group(0, group)
+            compute.dispatch_workgroups(rows // self.zones, len(SIZES))
+            compute.end()
+            device.queue.submit([encoder.finish()])
+            raw = device.queue.read_buffer(result)
+        finally:
+            profiles.destroy()
+            result.destroy()
+        out = np.frombuffer(raw, dtype=np.float32).reshape(1, len(SIZES), rows, hours, 5)
+        return out[..., :4], out[..., 4]
+
+
+def setup(hours, zones=1, adapter=None, *, fused_iterations=None):
+    if fused_iterations is not None and (
+        not supports_fusion(hours, zones) or fused_iterations < 1
+    ):
+        raise ValueError("Unsupported fused dimensions or iteration count")
     if adapter is None:
         adapter = select(
             wgpu.gpu.enumerate_adapters_sync(),
@@ -23,19 +75,28 @@ def setup(hours, zones=1, adapter=None):
         )
     print(adapter.info["device"], adapter.info["backend_type"])
     device = adapter.request_device_sync()
-    text = Path(__file__).with_name("step.wgsl").read_text(encoding="utf-8")
-    if zones > 1:
-        text = Path(__file__).with_name("linked.wgsl").read_text(encoding="utf-8")
-        text = text.replace("ZONES_PLACEHOLDER", f"{zones}u")
+    shader = "linked.wgsl" if zones > 1 else "step.wgsl"
+    if fused_iterations is not None:
+        shader = "fused.wgsl"
+    text = Path(__file__).with_name(shader).read_text(encoding="utf-8")
+    text = text.replace("ZONES_PLACEHOLDER", f"{zones}u")
+    if fused_iterations is not None:
+        text = text.replace("ITERATIONS_PLACEHOLDER", f"{fused_iterations}u")
     module = device.create_shader_module(code=text.replace("HOURS_PLACEHOLDER", f"{hours}u"))
     pipeline = device.create_compute_pipeline(
         layout="auto", compute={"module": module, "entry_point": "main"}
     )
+    if fused_iterations is not None:
+        pipeline = FusedPipeline(pipeline, hours, zones, fused_iterations)
     return device, pipeline
 
 
 def steps(device, pipeline, demand, price, checkpoints, linked=False):
     """Start from zero. Allocate, transfer, dispatch and read back checkpoints."""
+    if isinstance(pipeline, FusedPipeline):
+        if not linked or tuple(checkpoints) != (pipeline.iterations,):
+            raise ValueError("A fused run needs its single compiled linked checkpoint")
+        return pipeline.run(device, demand, price)
     usage = wgpu.BufferUsage
     packed = np.stack((demand, np.broadcast_to(price, demand.shape)), axis=-1).astype(
         np.float32

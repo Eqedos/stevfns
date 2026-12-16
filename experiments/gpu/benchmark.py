@@ -18,7 +18,7 @@ from adapters import BACKENDS, select
 from compare import cuts
 from dispatch import FEE
 from end_to_end import host_engine
-from gpu import setup
+from gpu import setup, supports_fusion
 from linked import ZONES, linked_matrices, profiles
 from split import split_trial
 
@@ -33,6 +33,9 @@ def arguments():
     )
     parser.add_argument("--backend", choices=BACKENDS, default=os.getenv("STEVFNS_BACKEND"))
     parser.add_argument("--scenarios", type=int, nargs="+", default=[4, 16])
+    parser.add_argument(
+        "--kernel", choices=("fused", "step"), help="Default: fuse when the week fits"
+    )
     parser.add_argument("--hours", type=int, default=168)
     parser.add_argument("--iterations", type=int, default=1000)
     parser.add_argument("--repeat", type=int, default=7)
@@ -47,6 +50,11 @@ def arguments():
         parser.error("Use a nonnegative seed and at least two hours")
     if len(set(args.scenarios)) != len(args.scenarios):
         parser.error("Pass distinct scenario counts")
+    fits = supports_fusion(args.hours, ZONES)
+    if args.kernel == "fused" and not fits:
+        parser.error("The fused kernel supports up to 256 hours with eight zones")
+    if args.kernel is None:
+        args.kernel = "fused" if fits else "step"
     return args
 
 
@@ -149,7 +157,8 @@ def main():
     if output.exists():
         raise SystemExit(f"Output exists: {output}. Choose a new path.")
     start = perf_counter()
-    device, pipeline = setup(args.hours, ZONES, adapter)
+    fused_iterations = args.iterations if args.kernel == "fused" else None
+    device, pipeline = setup(args.hours, ZONES, adapter, fused_iterations=fused_iterations)
     setup_seconds = perf_counter() - start
     info = adapter.info
     report = {
@@ -175,6 +184,7 @@ def main():
             "iterations": args.iterations,
             "zones": ZONES,
         },
+        "kernel": args.kernel,
         "setup_s": setup_seconds,
         "sample_columns": ["screen", "finish", "total"],
         "cases": [],
