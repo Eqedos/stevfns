@@ -79,7 +79,13 @@ See [validate.py](validate.py) for the same construction with the public API.
    up to the full LP if needed.
 6. **Split.** With $k$ fixed, each complete scenario is independent.
    [split.py](split.py) reuses one topology across four CPU workers.
-   Do not split the hours of a storage chain into independent LPs.
+   On long horizons with spare workers, [windows.py](windows.py) solves
+   overlapping sections in parallel to propose flows and prices. Each
+   section includes at least 512 core hours before rounding, with 120
+   extra hours on either side where possible. The combined proposal must
+   pass the full-horizon balance, bound and duality checks, including
+   all storage links at joins. A rejected proposal can suggest a basis for
+   a full solve. Local LP objectives never enter the investment decision.
 
 For a fixed plan with constraints $Ax=d$ and $0\le x\le u(k)$, any price
 vector $y$ yields

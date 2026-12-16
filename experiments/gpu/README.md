@@ -47,6 +47,10 @@ reference files use the step kernel.
 against exhaustive dispatch. The default `--finish forest` uses a dual
 simplex solver for this bounded network. Pass `--finish highs` to use
 the original LP refinement on both paths.
+When there are more workers than scenarios, long horizons can also
+use overlapping windows to propose a solution. Every accepted dispatch
+must pass checks over the entire horizon, including storage between windows.
+Use `--workers 1` to benchmark a single scenario without this step.
 
 An existing output file is preserved. Choose a fresh name for a rerun.
 If Vulkan is unavailable on Windows but the card appears under D3D12, try
@@ -225,6 +229,7 @@ when the application only solves once.
 | `same_math.py` | Compare CPU and GPU screening alone |
 | `end_to_end.py` | Compare paths using one joint final LP per remaining size |
 | `split.py` | Compare sequential and four-worker scenario finishes |
+| `windows.py` | Propose flows and prices for full-horizon verification |
 | `validate.py` | Build a full STEVFNs MILP and check held-out demand profiles |
 | `stress.py` | Check both devices against exhaustive dispatch for 48 cases including ties |
 
