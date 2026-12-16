@@ -28,6 +28,7 @@ def arguments():
     parser.add_argument(
         "--cpu-only", action="store_true", help="Skip GPU enumeration, setup and execution"
     )
+    parser.add_argument("--presolve", action="store_true", help="Apply CPU capacity bounds")
     parser.add_argument(
         "--device",
         help="Require a GPU name substring, ignoring spaces and case.",
@@ -59,6 +60,8 @@ def arguments():
         if args.list_adapters or args.device is not None or args.backend or args.kernel:
             parser.error("Do not combine --cpu-only with GPU selection or enumeration")
         return args
+    if args.presolve:
+        parser.error("Use --cpu-only for presolve. Device comparisons run identical work.")
     if args.device is None:
         args.device = os.environ.get("STEVFNS_GPU", "")
     if args.backend is None:
@@ -103,6 +106,7 @@ def run_case(args, device, pipeline, scenarios):
                     host_engine if name == "CPU" else None,
                     iterations=args.iterations,
                     fee=args.fee,
+                    presolve=args.presolve,
                     use_forest=args.finish == "forest",
                 )
                 k, value, times = result
@@ -193,6 +197,7 @@ def main():
             "hours": args.hours,
             "seed": args.seed,
             "fee": args.fee,
+            "presolve": args.presolve,
             "repeats": args.repeat,
             "cpu_threads": nb.get_num_threads(),
             "finish_workers": args.workers,

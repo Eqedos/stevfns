@@ -12,9 +12,14 @@ from polish import trial
 from same_math import cpu
 
 
-def host_engine(d, p, iterations):
-    raw = cpu(d.astype(np.float32), p.astype(np.float32), iterations)
+def host_engine(d, p, iterations, first=0):
+    raw = cpu(d.astype(np.float32), p.astype(np.float32), iterations, first)
     all_states = raw.transpose(0, 2, 3, 1).reshape(1, len(SIZES), *d.shape, 5)
+    if first:
+        # At any capacity up to the minimum load, all cheap units can
+        # produce in every hour. Backup at price 5 supplies the remainder.
+        # The schedule repair reconstructs those outputs from zero flows.
+        all_states[0, :first, :, :, 3] = 5
     return all_states[..., :4], all_states[..., 4]
 
 

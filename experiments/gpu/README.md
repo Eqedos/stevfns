@@ -120,6 +120,10 @@ PY
 ```
 
 For CPU screening, skip setup and call `solve_ring(demand, price)`.
+This enables the CPU presolve described in [the method](method.md).
+Use `benchmark.py --cpu-only --presolve` to measure it separately.
+The matched CPU and GPU benchmark keeps the same six-plan screen on both
+devices, even when the investment decision could be proved up front.
 Both paths map the winning FP64 schedule back into STEVFNs column order,
 check the full integer model and compare its objective with the solver.
 Building this model and its labelled tables costs extra time outside

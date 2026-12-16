@@ -10,7 +10,7 @@ from linked import ZONES, bounds, linked_costs, profiles
 
 
 @nb.njit(parallel=True, cache=True)
-def cpu(d, p, iterations):
+def cpu(d, p, iterations, first=0):
     """One task per plan and scenario. Time-contiguous structure-of-arrays."""
     m, times = d.shape
     scenarios = m // ZONES
@@ -21,7 +21,7 @@ def cpu(d, p, iterations):
     sigma = np.float32(0.99 / (2 + 1.98**2 + 1.992**2))
     two = np.float32(2)
     zero = np.float32(0)
-    for task in nb.prange(count):
+    for task in nb.prange(first * scenarios, count):
         k = np.float32(task // scenarios)
         index = (task % scenarios) * ZONES
         # Each task updates its own entire trajectory with no cross-thread barriers.

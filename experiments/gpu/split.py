@@ -28,29 +28,62 @@ def split_trial(
     *,
     use_forest=True,
     dispatch_out=None,
+    presolve=False,
 ):
     """Optionally store the winning FP64 dispatch in per-scenario LP order."""
     start = perf_counter()
-    if engine is None:
+    scenarios = d.shape[0] // ZONES
+    columns = ZONES * d.shape[1]
+    if dispatch_out is not None and (
+        dispatch_out.shape != (scenarios, 4 * columns - ZONES) or dispatch_out.dtype != float
+    ):
+        raise ValueError("Expected one FP64 vector per scenario")
+    if presolve:
+        if engine is not host_engine:
+            raise ValueError("Presolve requires the native CPU screen")
+        minimum = d.min()
+        if (
+            d.shape != p.shape
+            or len(d) % ZONES
+            or not (minimum >= 0 and d.max() <= 10)
+            or not np.isfinite(p).all()
+            or not p.max() <= 5
+        ):
+            raise ValueError("Expected complete rings with sufficient backup")
+        # At a uniform price of 5, storing or transferring energy has
+        # positive reduced cost. The resulting cut is tight at k=0.
+        slope = fee * d.shape[1] - (5 - p).sum() / len(d)
+        if slope > 1e-6:
+            if dispatch_out is not None:
+                dispatch_out.fill(0)
+                dispatch_out[:, columns : 2 * columns] = d.reshape(scenarios, columns)
+            cost = 5 * d.sum() / len(d)
+            elapsed = perf_counter() - start
+            return 0, cost, (elapsed, 0.0, elapsed)
+        # Free capacity can reproduce every smaller plan. Otherwise solve
+        # only the levels where the load can fall below cheap capacity.
+        first = len(SIZES) - 1 if fee == 0 else min(int(minimum) + 1, len(SIZES) - 1)
+        states, links = host_engine(d, p, iterations, first)
+    elif engine is None:
         states, links = steps(device, pipeline, d, p, (iterations,), linked=True)
     else:
         states, links = engine(d, p, iterations)
     lower, upper, schedule = fast_bounds(d, p, states[0], links[0])
     build = fee * d.shape[1] * SIZES
     keep = SIZES[lower + build <= min(upper + build) + 1e-6]
+    if presolve and fee == 0:
+        keep = SIZES[-1:]
     mid = perf_counter()
     template = linked_matrices(d[:ZONES], p[:ZONES])
     matrix = template["A_eq"]
     graph = topology(matrix) if use_forest else None
     csr = matrix.indptr, matrix.indices, matrix.data
-    scenarios = d.shape[0] // ZONES
-    columns = ZONES * d.shape[1]
     capacities = {}
     solutions = {}
     if dispatch_out is not None:
-        if dispatch_out.shape != (scenarios, len(template["c"])) or dispatch_out.dtype != float:
-            raise ValueError("Expected one FP64 vector per scenario")
-        solutions = {k: np.empty_like(dispatch_out) for k in keep}
+        solutions = {
+            k: dispatch_out if len(keep) == 1 else np.empty_like(dispatch_out) for k in keep
+        }
     for k in keep:
         capacities[k] = template["bounds"].copy()
         capacities[k][:columns, 1] = k
@@ -90,7 +123,7 @@ def split_trial(
     results = map(solve_job, jobs) if pool is None else pool.map(solve_job, jobs)
     cost = np.asarray(list(results)).reshape(-1, scenarios).mean(axis=1)
     pick = (cost + build[keep]).argmin()
-    if dispatch_out is not None:
+    if dispatch_out is not None and len(keep) > 1:
         dispatch_out[:] = solutions[keep[pick]]
     end = perf_counter()
     return keep[pick], cost[pick] + build[keep[pick]], (mid - start, end - mid, end - start)

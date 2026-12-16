@@ -96,6 +96,20 @@ finite bounds. See [OR-Tools' mathematical description of PDLP](https://develope
 for the importance of corrected dual objectives. The code checks numerical
 tolerances in double precision. It is not a formal interval-arithmetic proof.
 
+## Optional CPU presolve
+
+At uniform price 5, both storage and transfer have positive reduced cost.
+Backup on its own serves every load in these profiles. The lower bound
+therefore equals the backup-only cost at zero capacity. Its slope including
+investment is the number of hours times the fee minus the saving from
+running one extra unit at every hour, averaged over zones and scenarios.
+A strictly positive slope proves that building nothing is optimal.
+For levels no greater than the minimum load, that same price certifies
+running every cheap unit at capacity with no storage or transfers.
+At zero investment cost the largest capacity can reproduce any smaller
+plan, so only its dispatch needs to be solved. The fixed-work hardware
+comparison disables these shortcuts.
+
 ## Lessons for the main package
 
 - **Precompute sparse layouts.** In a three-run laptop profile of two
