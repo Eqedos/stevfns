@@ -9,6 +9,10 @@ then uses the original HiGHS finish on the complete scenario.
 import numba as nb
 import numpy as np
 
+# A large build can couple many hours before a backup generator becomes
+# marginal. A budget of two pivots per node often abandoned these solves.
+PIVOTS_PER_NODE = 6
+
 
 def topology(matrix):
     """Index the two ends of each column once, sharing them across jobs."""
@@ -306,7 +310,9 @@ def dispatch(graph, matrix, template_cost, upper, demand, prices, state, links, 
             if t + 1 < hours:
                 hint[2 * n + i - z] = state[z, t, 2]
             hint[3 * n - zones + i] = links[z, t]
-    return _checked_solve(graph, matrix, demand.ravel(), cost, upper, hint, 2 * n, out)
+    return _checked_solve(
+        graph, matrix, demand.ravel(), cost, upper, hint, PIVOTS_PER_NODE * n, out
+    )
 
 
 def finish(problem, graph, hint, limit=None, *, price=None, out=None):
@@ -327,7 +333,7 @@ def finish(problem, graph, hint, limit=None, *, price=None, out=None):
     ):
         raise ValueError("Expected one hint per variable and zero lower bounds")
     if limit is None:
-        limit = 2 * len(rhs)
+        limit = PIVOTS_PER_NODE * len(rhs)
     csr = matrix.indptr, matrix.indices, matrix.data
     if price is not None:
         # Overlapping windows can disagree about stock or its price. Only
