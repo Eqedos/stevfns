@@ -7,3 +7,11 @@
   `uv run pytest --cov` before handing off. Keep the lockfile in sync.
 - Update this file whenever a change establishes a durable design rule or alters
   the development workflow. Keep usage examples in the README and examples folder.
+
+## Model conventions
+
+- Keep process definitions solver-independent. A state name is local to one
+  process occurrence. Infer components from cost, limits and all arrow rules.
+- Period spaces occurrences. Arrow delay is destination minus source. Resolve
+  inputs at t - delay and outputs at t + delay, including negative delays.
+  Never discard a resource endpoint because it falls outside the schedule.
