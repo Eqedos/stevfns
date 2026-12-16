@@ -112,3 +112,15 @@ def test_reoptimize_after_parameter_change(backend):
     assert second.objective == pytest.approx(34)
     assert first.balances["dual"].tolist() == pytest.approx([2, 3], abs=1e-6)
     assert second.balances["dual"].tolist() == pytest.approx([4, 7], abs=1e-6)
+
+
+def test_inequality_only_rows_keep_duals_and_column_bounds(backend):
+    n = st.Network([0, 1, 2])
+    x = st.State("x", lower=-2, upper=10)
+    y = st.State("y", lower=1, upper=3)
+    cap = st.Parameter(lambda t, s: t + 2)
+    n.add_process("sale", cost=y - 2 * x, limits=[x + y - cap])
+    result = n.optimize(backend=backend)
+    assert result.objective == pytest.approx(-9)
+    assert result.solution.duals == pytest.approx([2, 2, 2], abs=1e-6)
+    assert result.states["value"].tolist() == pytest.approx([1, 1, 2, 1, 3, 1], abs=1e-6)

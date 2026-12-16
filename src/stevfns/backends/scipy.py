@@ -25,7 +25,13 @@ def _accumulate(rule: Expr, scale: float, coefficients: MutableMapping[int, floa
         return 0.0
     if isinstance(rule, Call):
         if rule.op == "add":
-            return math.fsum(_accumulate(arg, scale, coefficients) for arg in rule.args)
+            left, right = rule.args
+            return math.fsum(
+                (
+                    _accumulate(left, scale, coefficients),
+                    _accumulate(right, scale, coefficients),
+                )
+            )
         if rule.op == "mul":
             left, right = rule.args
             if isinstance(left, Constant):
@@ -75,15 +81,30 @@ class SciPyBackend:
 
         matrix = csr_matrix((data, indices, indptr), shape=(len(model.rows), n))
         states = [var.state for var in model.variables]
-        integer = [int(state.kind != "continuous") for state in states]
+        # Build dense bounds by column. A tuple per variable can trigger
+        # expensive collection of the whole expanded graph during assembly.
+        bounds = np.column_stack(
+            ([state.lower for state in states], [state.upper for state in states])
+        )
+        integer = None
+        if any(state.kind != "continuous" for state in states):
+            integer = [int(state.kind != "continuous") for state in states]
+        # Preserve the input row order without copying a homogeneous matrix.
+        if not inequalities:
+            a_eq, b_eq, a_ub, b_ub = matrix, rhs, None, None
+        elif not equalities:
+            a_eq, b_eq, a_ub, b_ub = None, None, matrix, rhs
+        else:
+            a_eq, b_eq = matrix[equalities], rhs[equalities]
+            a_ub, b_ub = matrix[inequalities], rhs[inequalities]
         result = linprog(
             c=[objective.get(i, 0.0) for i in range(n)],
-            A_ub=matrix[inequalities] if inequalities else None,
-            b_ub=rhs[inequalities] if inequalities else None,
-            A_eq=matrix[equalities] if equalities else None,
-            b_eq=rhs[equalities] if equalities else None,
-            bounds=[(state.lower, state.upper) for state in states],
-            integrality=integer if any(integer) else None,
+            A_ub=a_ub,
+            b_ub=b_ub,
+            A_eq=a_eq,
+            b_eq=b_eq,
+            bounds=bounds,
+            integrality=integer,
             method="highs",
             options=self.options,
         )
@@ -92,7 +113,7 @@ class SciPyBackend:
             raise OptimizationError(statuses.get(result.status, "solver_error"), result.message)
 
         duals = None
-        if not any(integer):
+        if integer is None:
             # HiGHS reports derivatives with respect to the right-hand side.
             prices = np.empty(len(model.rows))
             prices[equalities] = -result.eqlin.marginals
