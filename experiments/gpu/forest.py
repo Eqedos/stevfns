@@ -82,9 +82,10 @@ def _basis(graph, demand, cost, upper, hint, queue):
         while head < size:
             row = queue[head]
             head += 1
-            for pos in range(ptr[row], ptr[row + 1]):
+            # The first two entries in each canonical row are generators.
+            for pos in range(ptr[row] + 2, ptr[row + 1]):
                 col = cols[pos]
-                if col < 2 * n or not 1e-5 < hint[col] < upper[col] - 1e-5:
+                if not 1e-5 < hint[col] < upper[col] - 1e-5:
                     continue
                 other, a, b = _edge(left[col], right[col], u[col], v[col], row)
                 if basic[other] >= 0:
@@ -130,7 +131,9 @@ def _solve(graph, demand, cost, upper, hint, limit):
     row = -1
     feasible = 0
     while feasible < n:
-        row = (row + 1) % n
+        row += 1
+        if row == n:
+            row = 0
         leaving = basic[row]
         if -1e-9 <= x[leaving] <= upper[leaving] + 1e-9:
             feasible += 1
@@ -153,7 +156,7 @@ def _solve(graph, demand, cost, upper, hint, limit):
         while head < size:
             node = queue[head]
             head += 1
-            for pos in range(ptr[node], ptr[node + 1]):
+            for pos in range(ptr[node] + 2, ptr[node + 1]):
                 col = cols[pos]
                 child = owner[col]
                 if child >= 0 and child != node:
@@ -170,7 +173,21 @@ def _solve(graph, demand, cost, upper, hint, limit):
         anchor = -1
         for index in range(size):
             node = queue[index]
-            for pos in range(ptr[node], ptr[node + 1]):
+            # Generators are unit columns. They have no other endpoint
+            # and their reduced costs depend only on the local price.
+            for col in (node, node + n):
+                slope = direction[node]
+                if (
+                    owner[col] >= 0
+                    or upper[col] == 0
+                    or (x[col] == 0 and slope >= -1e-10)
+                    or (x[col] != 0 and slope <= 1e-10)
+                ):
+                    continue
+                step = (price[node] - cost[col]) / slope
+                if step < ratio:
+                    ratio, entering, anchor = step, col, node
+            for pos in range(ptr[node] + 2, ptr[node + 1]):
                 col = cols[pos]
                 if owner[col] >= 0 or upper[col] == 0:
                     continue
@@ -207,14 +224,23 @@ def _solve(graph, demand, cost, upper, hint, limit):
                 break
             node, _, _ = _edge(left[old], right[old], u[old], v[old], node)
             col = old
-        for side in range(2):
-            node = row if side == 0 else parent
-            change = -delta * (local if side == 0 else remote)
-            while node < n:
-                col = basic[node]
-                node, a, b = _edge(left[col], right[col], u[col], v[col], node)
-                x[col] += change / a
-                change = -change * b / a
+        # Advance both paths together so that the two dependent chains
+        # of memory reads overlap. Both contributions apply after a join.
+        near, far = row, parent
+        first, second = -delta * local, -delta * remote
+        while near < n or far < n:
+            if near < n:
+                col = basic[near]
+                near, a, b = _edge(left[col], right[col], u[col], v[col], near)
+                first /= a
+                x[col] += first
+                first *= -b
+            if far < n:
+                col = basic[far]
+                far, a, b = _edge(left[col], right[col], u[col], v[col], far)
+                second /= a
+                x[col] += second
+                second *= -b
     return x, price[:n]
 
 
