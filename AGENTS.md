@@ -21,6 +21,10 @@
   joins against each original full-horizon dispatch LP before accepting it.
   Compare solver forks in isolated environments. TZ-HiGHS and upstream
   HiGHS install the same Python module and must not share an environment.
+- Keep external GMPA data in a separate checkout. Run
+  `uv run --locked python experiments/gmpa/check.py` without external data.
+  For real cases compare the same source revision, replay the solution
+  against its original assets and distinguish fresh solves from updates.
 
 ## Model conventions
 
