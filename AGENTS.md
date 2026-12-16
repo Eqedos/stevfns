@@ -20,3 +20,6 @@
   the opposite sign. Test both directions whenever editing incidence logic.
 - Share columns across scenarios only for explicitly shared states, never
   across occurrences. Weight costs once and enforce every scenario's rows.
+- Keep solver imports inside adapters. Backends must reject unsupported rules
+  without relaxing them, preserve column and row ordering, and return only
+  optimal solutions. Network.optimize independently checks primal feasibility.

@@ -193,11 +193,15 @@ class Network:
         self._processes.update(updates)
         del self._resources[other]
 
-    def optimize(self, *, backend: Backend, tolerance: float = 1e-6) -> Result:
+    def optimize(self, *, backend: Backend | None = None, tolerance: float = 1e-6) -> Result:
         """Solve and check all bounds, integrality and rows to absolute tolerance."""
         from .results import Result
         from .solution import verify
 
+        if backend is None:
+            from .backends.cvxpy import CVXPYBackend
+
+            backend = CVXPYBackend()
         model = self.compile()
         solution = backend.solve(model)
         return Result(model, solution, verify(model, solution, tolerance))
