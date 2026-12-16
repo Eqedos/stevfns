@@ -27,7 +27,9 @@ def split_trial(
     fee=FEE,
     *,
     use_forest=True,
+    dispatch_out=None,
 ):
+    """Optionally store the winning FP64 dispatch in per-scenario LP order."""
     start = perf_counter()
     if engine is None:
         states, links = steps(device, pipeline, d, p, (iterations,), linked=True)
@@ -44,6 +46,11 @@ def split_trial(
     scenarios = d.shape[0] // ZONES
     columns = ZONES * d.shape[1]
     capacities = {}
+    solutions = {}
+    if dispatch_out is not None:
+        if dispatch_out.shape != (scenarios, len(template["c"])) or dispatch_out.dtype != float:
+            raise ValueError("Expected one FP64 vector per scenario")
+        solutions = {k: np.empty_like(dispatch_out) for k in keep}
     for k in keep:
         capacities[k] = template["bounds"].copy()
         capacities[k][:columns, 1] = k
@@ -52,6 +59,7 @@ def split_trial(
         k, s = job
         region = slice(s * ZONES, (s + 1) * ZONES)
         state = states[0, k, region]
+        out = solutions[k][s] if solutions else None
         if graph is not None:
             # Raw PDHG flows propose a basis only. The solver rebuilds
             # feasible flows in FP64 and checks the entire original LP.
@@ -64,6 +72,7 @@ def split_trial(
                 p[region],
                 state,
                 links[0, k, region],
+                out,
             )
             if value is not None:
                 return value
@@ -75,12 +84,14 @@ def split_trial(
         problem["bounds"] = capacities[k]
         lam = state[..., 3].astype(float).ravel() / ZONES
         primal = np.concatenate([block[k, region].ravel() for block in schedule])
-        return polish(problem, lam, threshold / ZONES, primal)[0]
+        return polish(problem, lam, threshold / ZONES, primal, out=out)[0]
 
     jobs = [(k, s) for k in keep for s in range(scenarios)]
     results = map(solve_job, jobs) if pool is None else pool.map(solve_job, jobs)
     cost = np.asarray(list(results)).reshape(-1, scenarios).mean(axis=1)
     pick = (cost + build[keep]).argmin()
+    if dispatch_out is not None:
+        dispatch_out[:] = solutions[keep[pick]]
     end = perf_counter()
     return keep[pick], cost[pick] + build[keep[pick]], (mid - start, end - mid, end - start)
 

@@ -243,16 +243,19 @@ def _certify(matrix, rhs, cost, upper, x, price):
 
 
 @nb.njit(cache=True, nogil=True)
-def _checked_solve(graph, matrix, rhs, cost, upper, hint, limit):
+def _checked_solve(graph, matrix, rhs, cost, upper, hint, limit, out=None):
     result = _solve(graph, rhs, cost, upper, hint, limit)
     if result is None:
         return None
     x, price = result
-    return _certify(matrix, rhs, cost, upper, x, price)
+    value = _certify(matrix, rhs, cost, upper, x, price)
+    if value is not None and out is not None:
+        out[:] = x
+    return value
 
 
 @nb.njit(cache=True, nogil=True)
-def dispatch(graph, matrix, template_cost, upper, demand, prices, state, links):
+def dispatch(graph, matrix, template_cost, upper, demand, prices, state, links, out=None):
     """Pack one scenario and solve it without holding the interpreter lock."""
     zones, hours = demand.shape
     n = zones * hours
@@ -277,7 +280,7 @@ def dispatch(graph, matrix, template_cost, upper, demand, prices, state, links):
             if t + 1 < hours:
                 hint[2 * n + i - z] = state[z, t, 2]
             hint[3 * n - zones + i] = links[z, t]
-    return _checked_solve(graph, matrix, demand.ravel(), cost, upper, hint, 2 * n)
+    return _checked_solve(graph, matrix, demand.ravel(), cost, upper, hint, 2 * n, out)
 
 
 def finish(problem, graph, hint, limit=None):
