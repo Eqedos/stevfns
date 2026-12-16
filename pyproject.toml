@@ -32,6 +32,11 @@ dev = [
     "pytest-cov>=7",
     "ruff>=0.14",
 ]
+gpu = [
+    "highspy>=1.12",
+    "numba==0.68.1",
+    "wgpu==0.33.0",
+]
 
 [tool.uv.build-backend]
 source-include = ["docs/**", "examples/**", "tests/**", "AGENTS.md", "CONTRIBUTING.md"]

@@ -10,6 +10,10 @@
 - Keep CI's versions and supported Python range consistent with pyproject.toml.
   Check `uv build --no-sources` and a clean wheel install after packaging changes.
   Exercise runnable examples in tests and compare both backends on shared models.
+- Keep hardware experiments under `experiments/gpu/` with dependencies in the
+  optional `gpu` group. Never require an adapter to import or test the library.
+  Keep generated reports under `benchmark-results/` and publish timings only
+  with the adapter, warm-up policy, timing boundaries and accuracy checks.
 
 ## Model conventions
 
