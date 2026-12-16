@@ -36,6 +36,7 @@ def arguments():
     parser.add_argument(
         "--kernel", choices=("fused", "step"), help="Default: fuse when the week fits"
     )
+    parser.add_argument("--finish", choices=("forest", "highs"), default="forest")
     parser.add_argument("--hours", type=int, default=168)
     parser.add_argument("--iterations", type=int, default=1000)
     parser.add_argument("--repeat", type=int, default=7)
@@ -101,6 +102,7 @@ def run_case(args, device, pipeline, scenarios):
                     pool,
                     host_engine if name == "CPU" else None,
                     iterations=args.iterations,
+                    use_forest=args.finish == "forest",
                 )
                 k, value, times = result
                 if int(k) != winner or not np.isfinite(value) or abs(value - target) > 1e-6:
@@ -185,6 +187,7 @@ def main():
             "zones": ZONES,
         },
         "kernel": args.kernel,
+        "finish": args.finish,
         "setup_s": setup_seconds,
         "sample_columns": ["screen", "finish", "total"],
         "cases": [],

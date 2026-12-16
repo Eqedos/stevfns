@@ -50,11 +50,21 @@ See [validate.py](validate.py) for the same construction with the public API.
 4. **Eliminate.** Drop a candidate only if its lower bound exceeds the best
    feasible upper bound by more than the numerical tolerance. Keep ties.
    Repeat the same complete scenario checks on the surviving plans.
-5. **Finish.** Use reduced costs to guess which variables should sit at a
+5. **Finish.** In the [forest solver](forest.py), a generator column
+   touches one balance and a transfer or storage column touches two.
+   Grow a tree from each proposed marginal generator using approximate
+   interior flows. Solve for prices from roots to leaves and flows in
+   reverse. Nonbasic flows take the bound indicated by their reduced
+   cost. A dual simplex pivot detaches a subtree at a violated bound,
+   shifts its prices until another column can enter, then restores the
+   balances along the changed paths. A cycle, pivot limit or failure to
+   verify every original constraint and the full primal-dual gap triggers
+   the HiGHS fallback. The initial guesses never certify a plan.
+   The [HiGHS fallback](polish.py) uses reduced costs to guess which variables should sit at a
    bound. Fix a variable only when the repaired schedule also places it
    there. Solve the smaller LP. Check all original constraints and compute
    the full primal-dual gap. Restore incorrectly fixed variables and retry,
-   up to the full LP if needed. See [polish.py](polish.py).
+   up to the full LP if needed.
 6. **Split.** With $k$ fixed, each complete scenario is independent.
    [split.py](split.py) reuses one topology across four CPU workers.
    Do not split the hours of a storage chain into independent LPs.
