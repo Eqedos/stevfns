@@ -128,4 +128,11 @@ includes a Radeon 860M reference, reproducible CPU and GPU comparisons, and
 instructions for an RX 9070 XT. The experiments use a separate uv group.
 The library and its regular test suite run without GPU dependencies.
 
+## GMPA case studies
+
+The [GMPA experiment](experiments/gmpa/README.md) builds STEVFNs networks
+from the original Indonesia and Indonesia–Malaysia sample assets. It checks
+the local solution against the source balances and times scenario updates
+separately from constructing the first network.
+
 Released under the [MIT License](LICENSE).
