@@ -6,7 +6,7 @@ import numba as nb
 import numpy as np
 from dispatch import SIZES
 from end_to_end import host_engine
-from gpu import setup, steps
+from gpu import setup, steps, supports_fusion
 from linked import ZONES, linked_costs, profiles
 from ring import solve_ring
 from split import split_trial
@@ -14,22 +14,39 @@ from split import split_trial
 
 def check_fusion():
     """Compare every lane before the LP finish could hide a shader error."""
-    for hours, count in ((2, 1), (17, 31), (168, 1000), (256, 100), (257, 43), (720, 999)):
-        d, p = profiles(2, hours)
-        device, pipeline = setup(hours, ZONES)
+    for zones, hours, count in (
+        (2, 2, 1),
+        (3, 37, 31),
+        (5, 73, 43),
+        (8, 17, 31),
+        (8, 168, 1000),
+        (8, 256, 100),
+        (8, 257, 43),
+        (8, 720, 999),
+        (10, 168, 1000),
+        (10, 171, 61),
+        (11, 170, 35),
+        (13, 253, 100),
+        (32, 64, 71),
+        (32, 139, 63),
+    ):
+        d, p = profiles(2, hours, zones=zones)
+        device, pipeline = setup(hours, zones)
         expected = steps(device, pipeline, d, p, (count,), linked=True)
         device.destroy()
-        options = [{"fused_iterations": count}] if hours <= 256 else []
-        if hours >= 168:
+        fits = supports_fusion(hours, zones)
+        options = [{"fused_iterations": count}] if fits else []
+        if not fits or hours >= 168:
             options.append({"tiled_iterations": count})
         for settings in options:
-            device, pipeline = setup(hours, ZONES, **settings)
+            device, pipeline = setup(hours, zones, **settings)
             actual = steps(device, pipeline, d, p, (count,), linked=True)
             device.destroy()
             for observed, reference in zip(actual, expected, strict=True):
                 np.testing.assert_allclose(
                     observed, reference, atol=1e-4, rtol=1e-5, equal_nan=False
                 )
+        print(zones, "zones", hours, "hours", count, "iterations matched step kernel")
 
 
 def run():

@@ -10,12 +10,12 @@ from linked import ZONES, bounds, linked_costs, profiles
 
 
 @nb.njit(parallel=True, cache=True)
-def cpu(d, p, iterations, first=0):
+def cpu(d, p, iterations, first=0, zones=ZONES):
     """One task per plan and scenario. Time-contiguous structure-of-arrays."""
     m, times = d.shape
-    scenarios = m // ZONES
+    scenarios = m // zones
     count = 6 * scenarios
-    out = np.zeros((count, 5, ZONES, times), np.float32)
+    out = np.zeros((count, 5, zones, times), np.float32)
     eta = np.float32(0.992)
     efficiency = np.float32(0.98)
     sigma = np.float32(0.99 / (2 + 1.98**2 + 1.992**2))
@@ -23,19 +23,19 @@ def cpu(d, p, iterations, first=0):
     zero = np.float32(0)
     for task in nb.prange(first * scenarios, count):
         k = np.float32(task // scenarios)
-        index = (task % scenarios) * ZONES
+        index = (task % scenarios) * zones
         # Each task updates its own entire trajectory with no cross-thread barriers.
         a = out[task, 0]
         b = out[task, 1]
         h = out[task, 2]
         y = out[task, 3]
         f = out[task, 4]
-        slack = np.empty((ZONES, times), np.float32)
-        incoming = np.empty((ZONES, times), np.float32)
-        carry = np.empty((ZONES, times), np.float32)
+        slack = np.empty((zones, times), np.float32)
+        incoming = np.empty((zones, times), np.float32)
+        carry = np.empty((zones, times), np.float32)
         for _ in range(iterations):
-            for z in range(ZONES):
-                dst = (z + 1) % ZONES
+            for z in range(zones):
+                dst = (z + 1) % zones
                 for t in range(times):
                     lam = y[z, t]
                     aa = min(max(a[z, t] + (lam - p[index + z, t]), zero), k)
@@ -54,8 +54,8 @@ def cpu(d, p, iterations, first=0):
                     b[z, t] = bb
                     h[z, t] = hh
                     f[z, t] = ff
-            for z in range(ZONES):
-                src = (z + ZONES - 1) % ZONES
+            for z in range(zones):
+                src = (z + zones - 1) % zones
                 for t in range(times):
                     r = slack[z, t] + carry[z, t]
                     if t > 0:

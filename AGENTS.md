@@ -17,6 +17,8 @@
   Run `uv run --locked --group gpu python experiments/gpu/check.py` for
   hardware-independent checks. A requested GPU must match the adapter used.
   Keep `benchmark.py --cpu-only` free of adapter enumeration and device setup.
+  Pass the ring size explicitly across solver, pipeline and reference data.
+  Test partial GPU vectors and wrap transfers only within one scenario.
   Treat time windows as proposals only. Verify flows, prices and storage
   joins against each original full-horizon dispatch LP before accepting it.
   Compare solver forks in isolated environments. TZ-HiGHS and upstream

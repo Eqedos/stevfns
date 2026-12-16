@@ -31,12 +31,17 @@ See [validate.py](validate.py) for the same construction with the public API.
    workgroup. One invocation holds all zones at an hour, so transfers
    stay local. The group shares prices before the primal update and
    extrapolated stock before the dual update. Separate arrays let each
-   phase finish reading its neighbours before the next overwrite. At
-   168 hours this uses 10,752 bytes of shared memory. All iterations
+   phase finish reading its neighbours before the next overwrite. Zones
+   are packed four per vector. The last real component connects to the
+   first zone even when the final vector is partial. Each hour needs
+   $32\lceil Z/4\rceil$ bytes of shared memory for $Z$ zones. At
+   168 hours this uses 10,752 bytes for eight zones or 16,128 bytes for
+   ten. All iterations
    run in one dispatch, followed by one readback.
    For longer horizons the tiled entry point shares the same update.
    One step depends on at most one hour on either side. To advance
-   20 steps, load 256 hours and write only the middle 216. The next
+   20 steps with eight zones, load 256 hours and write only the middle
+   216. With ten zones, load 170 and write the middle 130. The next
    dispatch reads those results, including the previous tile's storage.
    A shorter final pass uses a smaller overlap. Only the actual first
    and last hours have zero boundary stock. The CPU finish always solves

@@ -10,29 +10,29 @@ OVERLAP = 120
 MIN_CORE = 512
 
 
-def _blocks(x, hours):
+def _blocks(x, hours, zones):
     """Views in LP order. A zone has no stock column after its final hour."""
-    n = ZONES * hours
+    n = zones * hours
     return (
-        x[:n].reshape(ZONES, hours),
-        x[n : 2 * n].reshape(ZONES, hours),
-        x[2 * n : -n].reshape(ZONES, hours - 1),
-        x[-n:].reshape(ZONES, hours),
+        x[:n].reshape(zones, hours),
+        x[n : 2 * n].reshape(zones, hours),
+        x[2 * n : -n].reshape(zones, hours - 1),
+        x[-n:].reshape(zones, hours),
     )
 
 
-def proposals(pool, workers, d, p, states, links, keep):
+def proposals(pool, workers, d, p, states, links, keep, zones=ZONES):
     """Use surplus workers to propose flows and prices, never an objective."""
     hours = d.shape[1]
-    scenarios = len(d) // ZONES
+    scenarios = len(d) // zones
     parts = min(workers // scenarios, hours // MIN_CORE)
     if parts < 2:
         return {}
     core = (hours + parts - 1) // parts
     width = core + 2 * OVERLAP
-    template = linked_matrices(d[:ZONES, :width], p[:ZONES, :width])
+    template = linked_matrices(d[:zones, :width], p[:zones, :width], zones)
     graph = topology(template["A_eq"])
-    n = ZONES * width
+    n = zones * width
     bounds = {}
     for k in keep:
         bounds[k] = template["bounds"][:, 1].copy()
@@ -40,7 +40,7 @@ def proposals(pool, workers, d, p, states, links, keep):
 
     def solve(job):
         k, s, start = job
-        region = slice(s * ZONES, (s + 1) * ZONES)
+        region = slice(s * zones, (s + 1) * zones)
         left = max(0, min(start - OVERLAP, hours - width))
         sl = slice(left, left + width)
         state = states[k, region, sl]
@@ -53,7 +53,7 @@ def proposals(pool, workers, d, p, states, links, keep):
             )
         )
         cost = template["c"].copy()
-        cost[:n] = p[region, sl].ravel() / ZONES
+        cost[:n] = p[region, sl].ravel() / zones
         answer = _solve(graph, d[region, sl].ravel(), cost, bounds[k], hint, 2 * n)
         return left, answer
 
@@ -72,17 +72,19 @@ def proposals(pool, workers, d, p, states, links, keep):
             merged[key] = None
             continue
         if key not in merged:
-            merged[key] = np.empty(ZONES * (4 * hours - 1)), np.empty(ZONES * hours)
+            merged[key] = np.empty(zones * (4 * hours - 1)), np.empty(zones * hours)
         if merged[key] is None:
             continue
         flows, prices = merged[key]
         x, dual = answer
         end = min(start + core, hours)
         offset = start - left
-        for dst, src in zip(_blocks(flows, hours), _blocks(x, width), strict=True):
+        for dst, src in zip(
+            _blocks(flows, hours, zones), _blocks(x, width, zones), strict=True
+        ):
             count = min(end, dst.shape[1]) - start
             dst[:, start : start + count] = src[:, offset : offset + count]
-        prices.reshape(ZONES, hours)[:, start:end] = dual.reshape(ZONES, width)[
+        prices.reshape(zones, hours)[:, start:end] = dual.reshape(zones, width)[
             :, offset : offset + end - start
         ]
     return merged

@@ -19,7 +19,7 @@ from dispatch import SIZES, check, data
 from end_to_end import host_engine
 from fast_bounds import fast_bounds
 from forest import _certify, finish, topology
-from gpu import TILE_WIDTH, TiledPipeline, supports_fusion, tile_schedule
+from gpu import TiledPipeline, supports_fusion, tile_schedule, tile_width
 from linked import ZONES, bounds, linked_costs, linked_matrices, profiles
 from ring import RingModel, plan_ring, solve_ring
 from screen import screen
@@ -67,6 +67,8 @@ def check_reporting():
             "1",
             "--hours",
             "8",
+            "--zones",
+            "10",
             "--iterations",
             "10",
             "--fee",
@@ -86,6 +88,7 @@ def check_reporting():
         report = json.loads(output.read_text(encoding="utf-8"))
         assert report["gpu"] is None
         assert report["settings"]["fee"] == 4.1
+        assert report["settings"]["zones"] == 10
         assert report["settings"]["presolve"]
         case = report["cases"][0]
         assert case["reference"]["choice"] == 0
@@ -111,7 +114,10 @@ def check_models():
     assert not supports_fusion(257, ZONES)
     assert not supports_fusion(256, ZONES + 1)
     assert not supports_fusion(168, 1)
-    assert not supports_fusion(168, 4)
+    assert supports_fusion(168, 4)
+    assert supports_fusion(168, 10)
+    assert not supports_fusion(171, 10)
+    assert not supports_fusion(2, 33)
     d, p = data(48, 2)
     exact = fixed_costs(d, p, SIZES)
     assert np.allclose(exact, inventory_dp(d, p, SIZES), rtol=0, atol=1e-6)
@@ -152,13 +158,45 @@ def check_models():
         solve_ring(d, np.full_like(p, np.nan))
 
 
+def check_zones():
+    # No leakage between scenarios, even when the row count can be
+    # partitioned into several different numbers of complete rings.
+    for zones in (2, 3, 5, 10, 13, 32, 33):
+        hours = 17
+        d, p = profiles(2, hours, seed=8, zones=zones)
+        values = linked_costs(d, p, SIZES, zones)
+        raw, links = host_engine(d, p, 50, zones=zones)
+        lo, hi, _ = fast_bounds(d, p, raw[0], links[0], zones)
+        assert np.all(lo <= values + 1e-6)
+        assert np.all(hi >= values - 1e-6)
+        plan = plan_ring(d, p, zones=zones, iterations=50)
+        exact = values + 3.9 * hours * SIZES
+        assert plan.zones == zones
+        assert abs(plan.objective - exact.min()) < 1e-6
+        assert abs(plan.objective - exact[plan.capacity]) < 1e-6
+        assert plan.hourly["net_inflow"].abs().max() < 1e-6
+        if zones == 10:
+            labelled = RingModel(2, hours, zones).result(plan)
+            assert labelled.max_violation < 1e-6
+            milp = build(d, p, 3.9, zones).optimize(backend=st.SciPyBackend(mip_rel_gap=1e-9))
+            assert abs(milp.objective - labelled.objective) < 1e-6
+            with np.testing.assert_raises(ValueError):
+                RingModel(4, hours, 5).result(plan)
+            with np.testing.assert_raises(ValueError):
+                plan_ring(
+                    d, p, zones=10, pipeline=TiledPipeline((), hours, 5, 20), device=object()
+                )
+            with np.testing.assert_raises(ValueError):
+                plan_ring(d, p, zones=1)
+
+
 def check_tiling():
-    for hours in (2, 216, 217, 720, 8760):
+    for zones, hours in ((2, 2), (8, 216), (8, 217), (10, 171), (13, 720), (32, 8760)):
         for count in (1, 19, 20, 21, 43, 1000):
-            schedule = tile_schedule(hours, count)
+            schedule = tile_schedule(hours, count, zones)
             assert sum(halo * repeat for halo, repeat, _ in schedule) == count
             for halo, _, tiles in schedule:
-                core = TILE_WIDTH - 2 * halo
+                core = tile_width(zones) - 2 * halo
                 assert (tiles - 1) * core < hours <= tiles * core
 
     # Simulate a device that fits one full scenario per buffer. The final
@@ -184,17 +222,17 @@ def check_tiling():
 
 def check_bounds():
     rng = np.random.default_rng(81)
-    for hours in (2, 17, 168):
-        d, p = profiles(3, hours)
+    for zones, hours in ((8, 2), (10, 17), (7, 168)):
+        d, p = profiles(3, hours, zones=zones)
         raw = rng.uniform(-1, 7, (len(SIZES), *d.shape, 5)).astype(np.float32)
         state, links = raw[..., :4], raw[..., 4]
-        expected = bounds(d, p, state, links, return_schedule=True)
-        actual = fast_bounds(d, p, state, links)
+        expected = bounds(d, p, state, links, return_schedule=True, zones=zones)
+        actual = fast_bounds(d, p, state, links, zones)
         for a, b in zip((*actual[:2], *actual[2]), (*expected[:2], *expected[2]), strict=True):
             np.testing.assert_allclose(a, b, atol=1e-10, rtol=0)
     state[0, 0, 0, 3] = np.nan
     with np.testing.assert_raises(ValueError):
-        fast_bounds(d, p, state, links)
+        fast_bounds(d, p, state, links, zones)
 
 
 def check_forest():
@@ -400,6 +438,7 @@ if __name__ == "__main__":
         raise SystemExit("Run without -O so assertions are active")
     check_adapters()
     check_models()
+    check_zones()
     check_tiling()
     check_bounds()
     check_forest()

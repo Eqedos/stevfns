@@ -31,26 +31,23 @@ def split_trial(
     dispatch_out=None,
     presolve=False,
     workers=1,
+    zones=ZONES,
 ):
     """Optionally store the winning FP64 dispatch in per-scenario LP order."""
     start = perf_counter()
-    scenarios = d.shape[0] // ZONES
-    columns = ZONES * d.shape[1]
+    if zones < 2 or not len(d) or len(d) % zones or d.shape != p.shape:
+        raise ValueError("Expected complete rings with matching demand and prices")
+    scenarios = d.shape[0] // zones
+    columns = zones * d.shape[1]
     if dispatch_out is not None and (
-        dispatch_out.shape != (scenarios, 4 * columns - ZONES) or dispatch_out.dtype != float
+        dispatch_out.shape != (scenarios, 4 * columns - zones) or dispatch_out.dtype != float
     ):
         raise ValueError("Expected one FP64 vector per scenario")
     if presolve:
         if engine is not host_engine:
             raise ValueError("Presolve requires the native CPU screen")
         minimum = d.min()
-        if (
-            d.shape != p.shape
-            or len(d) % ZONES
-            or not (minimum >= 0 and d.max() <= 10)
-            or not np.isfinite(p).all()
-            or not p.max() <= 5
-        ):
+        if not (minimum >= 0 and d.max() <= 10) or not np.isfinite(p).all() or not p.max() <= 5:
             raise ValueError("Expected complete rings with sufficient backup")
         # At a uniform price of 5, storing or transferring energy has
         # positive reduced cost. The resulting cut is tight at k=0.
@@ -65,18 +62,22 @@ def split_trial(
         # Free capacity can reproduce every smaller plan. Otherwise solve
         # only the levels where the load can fall below cheap capacity.
         first = len(SIZES) - 1 if fee == 0 else min(int(minimum) + 1, len(SIZES) - 1)
-        states, links = host_engine(d, p, iterations, first)
+        states, links = host_engine(d, p, iterations, first, zones)
+    elif engine is host_engine:
+        states, links = host_engine(d, p, iterations, zones=zones)
     elif engine is None:
+        if pipeline.zones != zones or pipeline.hours != d.shape[1]:
+            raise ValueError("GPU pipeline dimensions differ from the dispatch model")
         states, links = steps(device, pipeline, d, p, (iterations,), linked=True)
     else:
         states, links = engine(d, p, iterations)
-    lower, upper, schedule = fast_bounds(d, p, states[0], links[0])
+    lower, upper, schedule = fast_bounds(d, p, states[0], links[0], zones)
     build = fee * d.shape[1] * SIZES
     keep = SIZES[lower + build <= min(upper + build) + 1e-6]
     if presolve and fee == 0:
         keep = SIZES[-1:]
     mid = perf_counter()
-    template = linked_matrices(d[:ZONES], p[:ZONES])
+    template = linked_matrices(d[:zones], p[:zones], zones)
     matrix = template["A_eq"]
     graph = topology(matrix) if use_forest else None
     csr = matrix.indptr, matrix.indices, matrix.data
@@ -92,20 +93,20 @@ def split_trial(
 
     windows = {}
     if graph is not None and pool is not None and workers > scenarios:
-        windows = proposals(pool, workers, d, p, states[0], links[0], keep)
+        windows = proposals(pool, workers, d, p, states[0], links[0], keep, zones)
 
     def scenario_lp(k, region):
         # Shallow copy shares the read-only CSR topology.
         problem = template.copy()
         problem["b_eq"] = d[region].ravel()
         problem["c"] = template["c"].copy()
-        problem["c"][:columns] = p[region].ravel() / ZONES
+        problem["c"][:columns] = p[region].ravel() / zones
         problem["bounds"] = capacities[k]
         return problem
 
     def solve_job(job):
         k, s = job
-        region = slice(s * ZONES, (s + 1) * ZONES)
+        region = slice(s * zones, (s + 1) * zones)
         state = states[0, k, region]
         out = solutions[k][s] if solutions else None
         if graph is not None:
@@ -130,9 +131,9 @@ def split_trial(
             if value is not None:
                 return value
         problem = scenario_lp(k, region)
-        lam = state[..., 3].astype(float).ravel() / ZONES
+        lam = state[..., 3].astype(float).ravel() / zones
         primal = np.concatenate([block[k, region].ravel() for block in schedule])
-        return polish(problem, lam, threshold / ZONES, primal, out=out)[0]
+        return polish(problem, lam, threshold / zones, primal, out=out)[0]
 
     jobs = [(k, s) for k in keep for s in range(scenarios)]
     results = map(solve_job, jobs) if pool is None else pool.map(solve_job, jobs)
