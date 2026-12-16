@@ -124,6 +124,25 @@ check the full integer model and compare its objective with the solver.
 Building this model and its labelled tables costs extra time outside
 the array benchmark. This experiment supports the ring topology only.
 
+For a compact operating schedule, use `plan_ring` with the same arguments.
+It returns the winning checked dispatch and builds a single hourly table
+on first access. The table reports inventory at the end of each hour,
+received energy after losses, net inflow and probability-weighted
+operating cost. Add `plan.capacity * plan.fee * hours` for the investment.
+To get full STEVFNs results for successive profiles, reuse one `RingModel`
+for the same number of scenarios and hours. Each call refreshes the
+prices, demand and fee while preserving earlier results.
+
+```python
+from ring import RingModel, plan_ring
+
+layout = RingModel(4, 168)
+for fee in (3.7, 3.9):
+    plan = plan_ring(demand, price, fee, device=device, pipeline=pipeline)
+    print(plan.capacity, plan.objective, plan.hourly.head())
+    result = layout.result(plan)  # Optional full graph and independent verification
+```
+
 ## Optional scaling and validation
 
 A larger run tests whether more scenarios amortize device overhead. The

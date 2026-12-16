@@ -3,6 +3,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,7 +21,7 @@ from fast_bounds import fast_bounds
 from forest import _certify, finish, topology
 from gpu import supports_fusion
 from linked import ZONES, bounds, linked_costs, linked_matrices, profiles
-from ring import solve_ring
+from ring import RingModel, plan_ring, solve_ring
 from screen import screen
 from split import split_trial
 from storage import inventory_dp
@@ -250,6 +251,47 @@ def check_split():
                     assert abs(value - exact.min()) < 1e-6
 
 
+def check_hourly():
+    model = RingModel(2, 24)
+    previous = []
+    for seed, fee in ((23, 3.9), (24, 3.7), (25, 4.1)):
+        d, p = profiles(2, 24, seed)
+        plan = plan_ring(d, p, fee)
+        d.fill(0)
+        p.fill(0)
+        result = model.result(plan)
+        previous.append((result, plan.objective))
+        table = plan.hourly
+        assert len(table) == 2 * ZONES * 24
+        assert table["net_inflow"].abs().max() < 1e-6
+        assert table["carry_in"].xs(0, level="time").eq(0).all()
+        assert table["inventory"].xs(23, level="time").eq(0).all()
+        total = table["weighted_cost"].sum() + plan.capacity * 24 * fee
+        assert abs(total - result.objective) < 1e-6
+        for state in ("base", "peak", "transfer", "inventory"):
+            actual = table[state]
+            if state == "inventory":
+                actual = actual[actual.index.get_level_values("time") != 23]
+            expected = result.states.xs(state, level="state")["value"]
+            np.testing.assert_allclose(actual, expected, atol=1e-10, rtol=0)
+        for field, operation in (("received", "line"), ("carry_in", "storage")):
+            flows = result.flows.xs("output", level="direction")
+            flows = flows[flows.index.get_level_values("process").str.startswith(operation)]
+            expected = flows.reset_index().sort_values(
+                ["scenario", "resource", "resource_time"]
+            )
+            actual = table[field]
+            if field == "carry_in":
+                actual = actual[actual.index.get_level_values("time") != 0]
+            np.testing.assert_allclose(actual, expected["flow"], atol=1e-10, rtol=0)
+    for result, objective in previous:
+        assert abs(result.objective - objective) < 1e-6
+    with np.testing.assert_raises(st.OptimizationError):
+        model.result(replace(plan, objective=plan.objective + 1))
+    with np.testing.assert_raises(ValueError):
+        RingModel(1, 24).result(plan)
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O so assertions are active")
@@ -259,5 +301,6 @@ if __name__ == "__main__":
     check_forest()
     check_certificate()
     check_split()
+    check_hourly()
     check_reporting()
     print("Adapter selection, storage, bounds and linked dispatch checks passed.")

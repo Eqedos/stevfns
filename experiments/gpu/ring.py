@@ -1,10 +1,13 @@
 """Return a checked STEVFNs result for the eight-zone planning experiment."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
+import pandas as pd
 import wgpu
-from dispatch import FEE
+from dispatch import ETA, FEE
 from end_to_end import host_engine
 from gpu import FusedPipeline
 from linked import ZONES
@@ -16,7 +19,57 @@ import stevfns as st
 from stevfns.solution import verify
 
 
-def solve_ring(
+@dataclass(frozen=True, eq=False)
+class RingPlan:
+    """A checked schedule in per-scenario LP order. The arrays belong to this plan."""
+
+    capacity: int
+    objective: float
+    fee: float
+    solver: str
+    demand: NDArray[np.float64]
+    prices: NDArray[np.float64]
+    dispatch: NDArray[np.float64]
+
+    @cached_property
+    def hourly(self) -> pd.DataFrame:
+        """One row per location and hour, with dispatch and physical balance."""
+        scenarios = len(self.dispatch)
+        hours = self.demand.shape[1]
+        n = ZONES * hours
+        shape = scenarios, ZONES, hours
+        x = self.dispatch
+        base = x[:, :n].reshape(shape)
+        peak = x[:, n : 2 * n].reshape(shape)
+        transfer = x[:, -n:].reshape(shape)
+        inventory = np.zeros(shape)
+        inventory[:, :, :-1] = x[:, 2 * n : -n].reshape(scenarios, ZONES, hours - 1)
+        carry = np.zeros(shape)
+        carry[:, :, 1:] = ETA * inventory[:, :, :-1]
+        received = 0.98 * np.roll(transfer, 1, axis=1)
+        net = base + peak + carry + received - self.demand.reshape(shape) - inventory - transfer
+        cost = self.prices.reshape(shape) * base + 5 * peak + 0.02 * transfer
+        return pd.DataFrame(
+            {
+                "demand": self.demand.ravel(),
+                "price": self.prices.ravel(),
+                "base": base.ravel(),
+                "peak": peak.ravel(),
+                "inventory": inventory.ravel(),
+                "carry_in": carry.ravel(),
+                "transfer": transfer.ravel(),
+                "received": received.ravel(),
+                "net_inflow": net.ravel(),
+                "weighted_cost": cost.ravel() / (scenarios * ZONES),
+            },
+            index=pd.MultiIndex.from_product(
+                [range(scenarios), range(ZONES), range(hours)],
+                names=["scenario", "zone", "time"],
+            ),
+        )
+
+
+def plan_ring(
     demand: NDArray[np.float64],
     prices: NDArray[np.float64],
     fee: float = FEE,
@@ -25,8 +78,8 @@ def solve_ring(
     pipeline: FusedPipeline | wgpu.GPUComputePipeline | None = None,
     iterations: int = 1000,
     workers: int = 4,
-) -> st.Result:
-    """Solve complete equally weighted rings and attach labelled flows and balances.
+) -> RingPlan:
+    """Solve complete equally weighted rings and return a compact hourly plan.
 
     Rows are scenario-major, then zone, with one column per hour. Omit
     both device and pipeline for CPU screening. The load range guarantees
@@ -74,27 +127,84 @@ def solve_ring(
             dispatch_out=dispatch,
         )
 
-    # Map by name and time rather than relying on model allocation order.
-    model = build(d, p, fee).compile()
-    values = np.full(len(model.variables), np.nan)
-    for index, row in enumerate(dispatch):
-        scenario = str(index)
-        values[model.columns[scenario, "invest", 0, "units per zone"]] = k
-        for zone in range(ZONES):
-            for t in range(hours):
-                i = zone * hours + t
-                generator = (scenario, f"generator{zone}", t)
-                values[model.columns[*generator, "base"]] = row[i]
-                values[model.columns[*generator, "peak"]] = row[n + i]
-                values[model.columns[scenario, f"line{zone}", t, "transfer"]] = row[-n + i]
-                if t + 1 < hours:
-                    col = model.columns[scenario, f"storage{zone}", t, "inventory"]
-                    values[col] = row[2 * n + i - zone]
-
+    for array in (d, p, dispatch):
+        array.setflags(write=False)
     solver = "ring-cpu" if device is None else "ring-gpu"
-    solution = st.Solution(tuple(map(float, values)), solver)
-    violation = verify(model, solution, 1e-6)
-    result = st.Result(model, solution, violation)
-    if not abs(result.objective - value) < 1e-6:
-        raise st.OptimizationError("invalid_solution", "Dispatch and model objectives differ")
-    return result
+    return RingPlan(int(k), float(value), fee, solver, d, p, dispatch)
+
+
+class RingModel:
+    """Reuse a STEVFNs layout while converting successive plans to full results."""
+
+    def __init__(self, scenarios: int, hours: int) -> None:
+        if scenarios < 1 or hours < 2:
+            raise ValueError("Expected at least one scenario and two hours")
+        self._demand = np.empty((scenarios * ZONES, hours))
+        self._prices = np.empty_like(self._demand)
+        fee = self._fee = np.empty(1)
+        self._network = build(self._demand, self._prices, st.Parameter(lambda t, s: fee[0]))
+        self._indices: NDArray[np.intp] | None = None
+
+    def _columns(self, model: st.Model) -> NDArray[np.intp]:
+        # Use names once to map LP columns, independent of state allocation order.
+        hours = self._demand.shape[1]
+        n = ZONES * hours
+        indices = np.empty((len(model.probabilities), 4 * n - ZONES), dtype=np.intp)
+        for scenario, row in zip(model.probabilities, indices, strict=True):
+            for z in range(ZONES):
+                for t in range(hours):
+                    i = z * hours + t
+                    generator = scenario, f"generator{z}", t
+                    row[i] = model.columns[*generator, "base"]
+                    row[n + i] = model.columns[*generator, "peak"]
+                    row[-n + i] = model.columns[scenario, f"line{z}", t, "transfer"]
+                    if t + 1 < hours:
+                        row[2 * n + i - z] = model.columns[
+                            scenario, f"storage{z}", t, "inventory"
+                        ]
+        return indices
+
+    def result(self, plan: RingPlan) -> st.Result:
+        """Refresh all inputs and verify the full integer model for one plan."""
+        if plan.demand.shape != self._demand.shape or plan.prices.shape != self._prices.shape:
+            raise ValueError("Plan dimensions differ from this ring")
+        self._demand[:] = plan.demand
+        self._prices[:] = plan.prices
+        self._fee[0] = plan.fee
+        model = self._network.compile()
+        if self._indices is None:
+            self._indices = self._columns(model)
+        values = np.full(len(model.variables), np.nan)
+        values[self._indices] = plan.dispatch
+        values[model.columns["0", "invest", 0, "units per zone"]] = plan.capacity
+        solution = st.Solution(tuple(map(float, values)), plan.solver)
+        violation = verify(model, solution, 1e-6)
+        result = st.Result(model, solution, violation)
+        if not abs(result.objective - plan.objective) < 1e-6:
+            raise st.OptimizationError(
+                "invalid_solution", "Dispatch and model objectives differ"
+            )
+        return result
+
+
+def solve_ring(
+    demand: NDArray[np.float64],
+    prices: NDArray[np.float64],
+    fee: float = FEE,
+    *,
+    device: wgpu.GPUDevice | None = None,
+    pipeline: FusedPipeline | wgpu.GPUComputePipeline | None = None,
+    iterations: int = 1000,
+    workers: int = 4,
+) -> st.Result:
+    """Build and verify a one-off STEVFNs result for these profiles."""
+    plan = plan_ring(
+        demand,
+        prices,
+        fee,
+        device=device,
+        pipeline=pipeline,
+        iterations=iterations,
+        workers=workers,
+    )
+    return RingModel(len(plan.dispatch), plan.demand.shape[1]).result(plan)
