@@ -124,6 +124,24 @@ class Network:
         self._next_location += 1
         return resource
 
+    def set_balance(
+        self, name: str, balance: Balance, *, times: Iterable[Time] | None = None
+    ) -> None:
+        """Set the rule for specific resource times, or reset the whole circle."""
+        resource = self._resources[name]
+        if times is None:
+            self._resources[name] = replace(resource, balance=balance, overrides={})
+            return
+        overrides = dict(resource.overrides)
+        for time in _times(times):
+            if isinstance(time, int) != isinstance(self.snapshots[0], int):
+                raise TypeError("Resource times must use the same time type as snapshots")
+            if balance == resource.balance:
+                overrides.pop(time, None)
+            else:
+                overrides[time] = balance
+        self._resources[name] = replace(resource, overrides=overrides)
+
     def add_process(
         self,
         name: str,
@@ -182,7 +200,11 @@ class Network:
         if keep == other:
             raise ValueError("Select two different resources")
         left, right = self._resources[keep], self._resources[other]
-        if (left.kind, left.balance) != (right.kind, right.balance):
+        if (left.kind, left.balance, left.overrides) != (
+            right.kind,
+            right.balance,
+            right.overrides,
+        ):
             raise ValueError("Only resources of the same kind and balance rule can merge")
         updates = {}
         for name, box in self._processes.items():
