@@ -1,5 +1,6 @@
 """Space Time Energy Vector Flow Networks."""
 
+from .backends.cvxpy import CVXPYBackend
 from .components import Arrow, Process, Resource, schedule
 from .expressions import Expr, Parameter, State, Time, maximum, sqrt
 from .model import Model
@@ -10,6 +11,7 @@ from .solution import Backend, OptimizationError, Solution, UnsupportedModelErro
 __all__ = [
     "Arrow",
     "Backend",
+    "CVXPYBackend",
     "Edge",
     "Expr",
     "Graph",

@@ -44,6 +44,13 @@ python_version = "3.11"
 strict = true
 files = ["src", "examples"]
 
+# CVXPY's dynamic atoms and SciPy's solver interfaces lack complete stubs.
+# Keep strict checks on our own adapters and their public protocols.
+[[tool.mypy.overrides]]
+module = ["cvxpy.*", "scipy.*"]
+follow_imports = "skip"
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 addopts = "-ra --strict-config --strict-markers --import-mode=importlib"
 testpaths = ["tests"]
