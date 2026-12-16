@@ -218,7 +218,7 @@ def _solve(graph, demand, cost, upper, hint, limit):
     return x, price[:n]
 
 
-@nb.njit(cache=True)
+@nb.njit(cache=True, nogil=True)
 def _certify(matrix, rhs, cost, upper, x, price):
     """Recompute all residuals and reduced costs from the original CSR rows."""
     ptr, cols, data = matrix
@@ -283,7 +283,7 @@ def dispatch(graph, matrix, template_cost, upper, demand, prices, state, links, 
     return _checked_solve(graph, matrix, demand.ravel(), cost, upper, hint, 2 * n, out)
 
 
-def finish(problem, graph, hint, limit=None):
+def finish(problem, graph, hint, limit=None, *, price=None, out=None):
     """Accept only a feasible point with a matching full LP lower bound."""
     rhs = problem["b_eq"]
     matrix = problem["A_eq"]
@@ -294,6 +294,8 @@ def finish(problem, graph, hint, limit=None):
         or matrix.indptr is not graph[0]
         or matrix.indices is not graph[1]
         or hint.shape != cost.shape
+        or (price is not None and price.shape != rhs.shape)
+        or (out is not None and (out.shape != cost.shape or out.dtype != float))
         or upper.shape != cost.shape
         or not np.all(problem["bounds"][:, 0] == 0)
     ):
@@ -301,4 +303,14 @@ def finish(problem, graph, hint, limit=None):
     if limit is None:
         limit = 2 * len(rhs)
     csr = matrix.indptr, matrix.indices, matrix.data
-    return _checked_solve(graph, csr, rhs, cost, upper, hint, limit)
+    if price is not None:
+        # Overlapping windows can disagree about stock or its price. Only
+        # the original full LP, including every boundary arc, can accept them.
+        value = _certify(csr, rhs, cost, upper, hint, price)
+        if value is not None:
+            if out is not None:
+                out[:] = hint
+            return value
+        # A rejected proposal may still suggest a good basis.
+        hint = hint.astype(np.float32)
+    return _checked_solve(graph, csr, rhs, cost, upper, hint, limit, out)

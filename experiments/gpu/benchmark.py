@@ -107,6 +107,7 @@ def run_case(args, device, pipeline, scenarios):
                     iterations=args.iterations,
                     fee=args.fee,
                     presolve=args.presolve,
+                    workers=args.workers,
                     use_forest=args.finish == "forest",
                 )
                 k, value, times = result

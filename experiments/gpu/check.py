@@ -26,6 +26,7 @@ from screen import screen
 from split import split_trial
 from storage import inventory_dp
 from validate import build
+from windows import proposals
 
 import stevfns as st
 
@@ -247,6 +248,48 @@ def check_certificate():
     assert _certify(csr, price, np.ones(2), np.ones(2), np.array([2.0, -1.0]), price) is None
 
 
+def check_windows():
+    # Unequal final windows. Flat load makes the exact solution transparent.
+    hours = 1025
+    d = np.full((ZONES, hours), 6.0)
+    p = np.ones_like(d)
+    problem = linked_matrices(d, p)
+    problem["bounds"][: d.size, 1] = 3
+    graph = topology(problem["A_eq"])
+    states = np.zeros((len(SIZES), *d.shape, 4), dtype=np.float32)
+    links = np.zeros(states.shape[:-1], dtype=np.float32)
+    states[3, ..., :2] = 3.0
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert not proposals(pool, 1, d, p, states, links, [3])
+        x, price = proposals(pool, 2, d, p, states, links, [3])[3, 0]
+    out = np.full_like(x, np.nan)
+    # Disable the recovery solve to observe whether the proposal itself
+    # passes. Both flow and reduced cost must agree across the join.
+    with patch("forest._checked_solve", return_value=None) as retry:
+        assert finish(problem, graph, x, price=price, out=out) == 18 * hours
+        retry.assert_not_called()
+        np.testing.assert_array_equal(out, x)
+        seam = (hours + 1) // 2
+        bad = x.copy()
+        bad[2 * d.size + seam - 1] = 1.0
+        assert finish(problem, graph, bad, price=price) is None
+        wrong = price.copy()
+        wrong[seam] = 0
+        assert finish(problem, graph, x, price=wrong) is None
+        assert retry.call_count == 2
+    assert finish(problem, graph, bad, price=wrong) == 18 * hours
+    with np.testing.assert_raises(ValueError):
+        finish(problem, graph, x, price=price[:-1])
+    # A nontrivial dispatch must match a single master with continuous
+    # storage across all hours, both in value and in the returned schedule.
+    d, p = profiles(1, hours, seed=72)
+    k, value, _ = cuts(d, p, 3.9, assemble=linked_matrices)
+    plan = plan_ring(d, p, workers=2)
+    assert plan.capacity == k
+    assert abs(plan.objective - value) < 1e-6
+    assert plan.hourly["net_inflow"].abs().max() < 1e-6
+
+
 def check_split():
     # Vary the number of zones' time steps and retain ties. Use distinct
     # prices for each worker and check both exact finishes independently.
@@ -361,6 +404,7 @@ if __name__ == "__main__":
     check_bounds()
     check_forest()
     check_certificate()
+    check_windows()
     check_split()
     check_hourly()
     check_presolve()

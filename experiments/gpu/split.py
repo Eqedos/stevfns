@@ -9,10 +9,11 @@ from compare import cuts
 from dispatch import FEE, SIZES
 from end_to_end import host_engine
 from fast_bounds import fast_bounds
-from forest import dispatch, topology
+from forest import dispatch, finish, topology
 from gpu import setup, steps
 from linked import ZONES, linked_matrices, profiles
 from polish import polish
+from windows import proposals
 
 
 def split_trial(
@@ -29,6 +30,7 @@ def split_trial(
     use_forest=True,
     dispatch_out=None,
     presolve=False,
+    workers=1,
 ):
     """Optionally store the winning FP64 dispatch in per-scenario LP order."""
     start = perf_counter()
@@ -88,12 +90,30 @@ def split_trial(
         capacities[k] = template["bounds"].copy()
         capacities[k][:columns, 1] = k
 
+    windows = {}
+    if graph is not None and pool is not None and workers > scenarios:
+        windows = proposals(pool, workers, d, p, states[0], links[0], keep)
+
+    def scenario_lp(k, region):
+        # Shallow copy shares the read-only CSR topology.
+        problem = template.copy()
+        problem["b_eq"] = d[region].ravel()
+        problem["c"] = template["c"].copy()
+        problem["c"][:columns] = p[region].ravel() / ZONES
+        problem["bounds"] = capacities[k]
+        return problem
+
     def solve_job(job):
         k, s = job
         region = slice(s * ZONES, (s + 1) * ZONES)
         state = states[0, k, region]
         out = solutions[k][s] if solutions else None
         if graph is not None:
+            if (proposal := windows.get(job)) is not None:
+                x, price = proposal
+                value = finish(scenario_lp(k, region), graph, x, price=price, out=out)
+                if value is not None:
+                    return value
             # Raw PDHG flows propose a basis only. The solver rebuilds
             # feasible flows in FP64 and checks the entire original LP.
             value = dispatch(
@@ -109,12 +129,7 @@ def split_trial(
             )
             if value is not None:
                 return value
-        # Shallow copy shares the read-only CSR topology.
-        problem = template.copy()
-        problem["b_eq"] = d[region].ravel()
-        problem["c"] = template["c"].copy()
-        problem["c"][:columns] = p[region].ravel() / ZONES
-        problem["bounds"] = capacities[k]
+        problem = scenario_lp(k, region)
         lam = state[..., 3].astype(float).ravel() / ZONES
         primal = np.concatenate([block[k, region].ravel() for block in schedule])
         return polish(problem, lam, threshold / ZONES, primal, out=out)[0]
