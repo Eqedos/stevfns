@@ -8,6 +8,7 @@ then uses the original HiGHS finish on the complete scenario.
 
 import numba as nb
 import numpy as np
+from transfer import postpone
 
 # A large build can couple many hours before a backup generator becomes
 # marginal. A budget of two pivots per node often abandoned these solves.
@@ -310,6 +311,7 @@ def dispatch(graph, matrix, template_cost, upper, demand, prices, state, links, 
             if t + 1 < hours:
                 hint[2 * n + i - z] = state[z, t, 2]
             hint[3 * n - zones + i] = links[z, t]
+    postpone(hint, zones, hours, 2 if upper[0] == 5 else 1)
     return _checked_solve(
         graph, matrix, demand.ravel(), cost, upper, hint, PIVOTS_PER_NODE * n, out
     )

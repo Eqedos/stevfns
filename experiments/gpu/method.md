@@ -69,6 +69,12 @@ See [validate.py](validate.py) for the same construction with the public API.
    Repeat the same complete scenario checks on the surviving plans.
 5. **Finish.** In the [forest solver](forest.py), a generator column
    touches one balance and a transfer or storage column touches two.
+   First [postpone transfers](transfer.py) when stock and future line
+   limits allow it. Delaying $q$ adds $q$ to source stock and removes
+   $0.98q$ at the destination. The line then needs to carry only $0.992q$
+   at the next hour. A backward pass finds room for deferred flow and a
+   forward pass applies it. This preserves the original residuals, so
+   infeasible guesses still require a full solve.
    Grow a tree from each proposed marginal generator using approximate
    interior flows. Solve for prices from roots to leaves and flows in
    reverse. Nonbasic flows take the bound indicated by their reduced
