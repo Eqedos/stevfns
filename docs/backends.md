@@ -81,3 +81,11 @@ coefficients into a sparse matrix and calls HiGHS directly through
 `scipy.optimize.linprog`. It accepts `linprog` options as keyword arguments,
 for example `st.SciPyBackend(presolve=True)`. Use it for large linear time
 grids or mixed-integer linear models.
+
+The [direct HiGHS adapter](../src/stevfns/backends/highs.py) accepts
+continuous LPs. Install `stevfns[highs]` or run `uv sync --locked --extra highs`.
+Create one `backend = st.HighsBackend()` and keep passing it to
+`network.optimize(backend=backend)` as parameters change. Cost and right-hand
+side updates can reuse the native LP and its simplex basis. A new network
+layout or changed matrix coefficients trigger a rebuild. Use one instance
+per independently evolving problem. Keyword options go to highspy.

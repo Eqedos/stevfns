@@ -40,5 +40,7 @@
 - Keep solver imports inside adapters. Backends must reject unsupported rules
   without relaxing them, preserve column and row ordering, and return only
   optimal solutions. Network.optimize independently checks primal feasibility.
+  Retain a native HiGHS basis only across compatible continuous LPs. Rebuild
+  on matrix or layout changes and discard failed updates.
 - Group repeated CVXPY expressions by tree structure and constant sign. Test
   that grouped rows restore original dual ordering and preserve integer masks.
