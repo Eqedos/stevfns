@@ -5,6 +5,7 @@ import os
 import platform
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
@@ -16,7 +17,7 @@ from adapters import BACKENDS, select
 from compare import cuts
 from dispatch import FEE
 from end_to_end import host_engine
-from gpu import setup, supports_fusion, tile_schedule
+from gpu import MAX_FUSED_ZONES, setup, supports_fusion, tile_schedule
 from linked import ZONES, linked_matrices, profiles
 from report import revision, save_report
 from split import split_trial
@@ -36,9 +37,14 @@ def arguments():
     parser.add_argument("--backend", choices=BACKENDS)
     parser.add_argument("--scenarios", type=int, nargs="+", default=[4, 16])
     parser.add_argument(
-        "--kernel", choices=("fused", "tiled", "step"), help="Tile horizons over 256 hours"
+        "--kernel",
+        choices=("fused", "tiled", "step"),
+        help="Default to full horizons when they fit in shared memory",
     )
     parser.add_argument("--finish", choices=("forest", "highs"), default="forest")
+    parser.add_argument(
+        "--zones", type=int, default=ZONES, help="Locations in each transfer ring"
+    )
     parser.add_argument("--hours", type=int, default=168)
     parser.add_argument("--iterations", type=int, default=1000)
     parser.add_argument("--repeat", type=int, default=7)
@@ -50,6 +56,8 @@ def arguments():
     args = parser.parse_args()
     if min(*args.scenarios, args.repeat, args.threads, args.workers, args.iterations) < 1:
         parser.error("Scenarios, repetitions, threads, workers and iterations must be positive")
+    if args.zones < 2:
+        parser.error("Use at least two zones per ring")
     if args.seed < 0 or args.hours < 2:
         parser.error("Use a nonnegative seed and at least two hours")
     if not np.isfinite(args.fee) or args.fee < 0:
@@ -66,9 +74,13 @@ def arguments():
         args.device = os.environ.get("STEVFNS_GPU", "")
     if args.backend is None:
         args.backend = os.environ.get("STEVFNS_BACKEND", "")
-    fits = supports_fusion(args.hours, ZONES)
+    fits = supports_fusion(args.hours, args.zones)
     if args.kernel == "fused" and not fits:
-        parser.error("The fused kernel supports up to 256 hours with eight zones")
+        parser.error("These hours and zones exceed the fused workgroup limits")
+    if args.kernel == "tiled" and args.zones > MAX_FUSED_ZONES:
+        parser.error(f"The tiled kernel supports up to {MAX_FUSED_ZONES} zones")
+    if args.kernel is None and args.zones > MAX_FUSED_ZONES:
+        args.kernel = "step"
     if args.kernel is None:
         args.kernel = "fused" if fits else "tiled"
     return args
@@ -87,9 +99,11 @@ def summarize(samples):
 
 def run_case(args, device, pipeline, scenarios):
     # Compare to an independent FP64 master with warm-started LP cuts.
-    d, p = profiles(scenarios, args.hours, args.seed)
+    d, p = profiles(scenarios, args.hours, args.seed, args.zones)
     t = perf_counter()
-    winner, target, path = cuts(d, p, args.fee, assemble=linked_matrices)
+    winner, target, path = cuts(
+        d, p, args.fee, assemble=partial(linked_matrices, zones=args.zones)
+    )
     reference_s = perf_counter() - t
     first = {}
     paths = ("CPU",) if args.cpu_only else ("CPU", "GPU")
@@ -108,6 +122,7 @@ def run_case(args, device, pipeline, scenarios):
                     fee=args.fee,
                     presolve=args.presolve,
                     workers=args.workers,
+                    zones=args.zones,
                     use_forest=args.finish == "forest",
                 )
                 k, value, times = result
@@ -172,7 +187,7 @@ def main():
         start = perf_counter()
         device, pipeline = setup(
             args.hours,
-            ZONES,
+            args.zones,
             adapter,
             fused_iterations=args.iterations if args.kernel == "fused" else None,
             tiled_iterations=args.iterations if args.kernel == "tiled" else None,
@@ -203,7 +218,7 @@ def main():
             "cpu_threads": nb.get_num_threads(),
             "finish_workers": args.workers,
             "iterations": args.iterations,
-            "zones": ZONES,
+            "zones": args.zones,
         },
         "kernel": args.kernel,
         "finish": args.finish,
@@ -213,7 +228,7 @@ def main():
     }
     print("First call excluded per case.")
     if args.kernel == "tiled":
-        report["tile_schedule"] = tile_schedule(args.hours, args.iterations)
+        report["tile_schedule"] = tile_schedule(args.hours, args.iterations, args.zones)
     for count in args.scenarios:
         print(f"Checking {count} scenarios against the HiGHS reference...", flush=True)
         report["cases"].append(run_case(args, device, pipeline, count))

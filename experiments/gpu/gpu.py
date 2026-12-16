@@ -16,12 +16,28 @@ from screen import price_bounds, repair, screen
 CHECKS = (10, 30, 100, 200, 300)
 TILE_WIDTH = 256
 TILE_STEPS = 20
+MAX_FUSED_ZONES = 32
 
 
 # WebGPU's default limits allow 256 invocations and 16 KiB of shared memory.
-# The shader packs eight zones in two vec4s. Prices and carry use 64 bytes/hour.
+# Prices and carry each need one vec4 per group of up to four zones.
+def tile_width(zones):
+    if not 2 <= zones <= MAX_FUSED_ZONES:
+        raise ValueError(f"Fused and tiled kernels support 2 to {MAX_FUSED_ZONES} zones")
+    return min(TILE_WIDTH, 16384 // (32 * ((zones + 3) // 4)))
+
+
 def supports_fusion(hours, zones):
-    return zones == 8 and 1 <= hours <= 256
+    return 2 <= zones <= MAX_FUSED_ZONES and 1 <= hours <= tile_width(zones)
+
+
+@dataclass(frozen=True)
+class LinkedPipeline:
+    """Remember the ring dimensions compiled into the one-step shader."""
+
+    pipeline: wgpu.GPUComputePipeline
+    hours: int
+    zones: int
 
 
 @dataclass(frozen=True)
@@ -65,15 +81,16 @@ class FusedPipeline:
         return out[..., :4], out[..., 4]
 
 
-def tile_schedule(hours, iterations):
+def tile_schedule(hours, iterations, zones=8):
     """Return (steps per dispatch, dispatches, time tiles) for each pass."""
     if hours < 2 or iterations < 1:
         raise ValueError("Expected at least two hours and a positive iteration count")
+    width = tile_width(zones)
     full, tail = divmod(iterations, TILE_STEPS)
     parts = []
     for halo, count in ((TILE_STEPS, full), (tail, 1)):
         if count and halo:
-            stride = TILE_WIDTH - 2 * halo
+            stride = width - 2 * halo
             parts.append((halo, count, (hours + stride - 1) // stride))
     return parts
 
@@ -92,7 +109,7 @@ class TiledPipeline:
         if not rows or hours != self.hours or rows % self.zones or demand.shape != price.shape:
             raise ValueError("Expected matching profiles with complete rings of zones")
         # Keep submissions small on a display adapter. Each scenario includes
-        # all plans, all eight zones and every hour in the horizon.
+        # all plans, all zones and every hour in the horizon.
         limit = device.limits["max-storage-buffer-binding-size"]
         size = hours * self.zones * len(SIZES) * 20
         if size > limit:
@@ -150,8 +167,13 @@ class TiledPipeline:
 
 
 def setup(hours, zones=1, adapter=None, *, fused_iterations=None, tiled_iterations=None):
+    if hours < 1 or zones < 1:
+        raise ValueError("Use positive hours and zones")
     if tiled_iterations is not None and (
-        fused_iterations is not None or zones != 8 or hours < 2 or tiled_iterations < 1
+        fused_iterations is not None
+        or not 2 <= zones <= MAX_FUSED_ZONES
+        or hours < 2
+        or tiled_iterations < 1
     ):
         raise ValueError("Unsupported tiled dimensions or iteration count")
     if fused_iterations is not None and (
@@ -175,7 +197,7 @@ def setup(hours, zones=1, adapter=None, *, fused_iterations=None, tiled_iteratio
 
     def compile_shader(count, halo=0):
         code = text.replace("ITERATIONS_PLACEHOLDER", f"{count}u")
-        code = code.replace("WIDTH_PLACEHOLDER", f"{TILE_WIDTH if halo else hours}u")
+        code = code.replace("WIDTH_PLACEHOLDER", f"{tile_width(zones) if halo else hours}u")
         code = code.replace("HALO_PLACEHOLDER", f"{halo}u")
         module = device.create_shader_module(code=code)
         entry = "tiled" if halo else "main"
@@ -186,12 +208,14 @@ def setup(hours, zones=1, adapter=None, *, fused_iterations=None, tiled_iteratio
     if tiled_iterations is not None:
         passes = tuple(
             (compile_shader(halo, halo), count, tiles)
-            for halo, count, tiles in tile_schedule(hours, tiled_iterations)
+            for halo, count, tiles in tile_schedule(hours, tiled_iterations, zones)
         )
         return device, TiledPipeline(passes, hours, zones, tiled_iterations)
     pipeline = compile_shader(fused_iterations)
     if fused_iterations is not None:
         pipeline = FusedPipeline(pipeline, hours, zones, fused_iterations)
+    elif zones > 1:
+        pipeline = LinkedPipeline(pipeline, hours, zones)
     return device, pipeline
 
 
@@ -201,6 +225,15 @@ def steps(device, pipeline, demand, price, checkpoints, linked=False):
         if not linked or tuple(checkpoints) != (pipeline.iterations,):
             raise ValueError("A fused run needs its single compiled linked checkpoint")
         return pipeline.run(device, demand, price)
+    if isinstance(pipeline, LinkedPipeline):
+        if (
+            not linked
+            or demand.shape != price.shape
+            or demand.shape[1] != pipeline.hours
+            or len(demand) % pipeline.zones
+        ):
+            raise ValueError("Expected matching profiles with complete rings of zones")
+        pipeline = pipeline.pipeline
     usage = wgpu.BufferUsage
     packed = np.stack((demand, np.broadcast_to(price, demand.shape)), axis=-1).astype(
         np.float32

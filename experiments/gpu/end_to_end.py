@@ -12,8 +12,10 @@ from polish import trial
 from same_math import cpu
 
 
-def host_engine(d, p, iterations, first=0):
-    raw = cpu(d.astype(np.float32), p.astype(np.float32), iterations, first)
+def host_engine(d, p, iterations, first=0, zones=ZONES):
+    if zones < 2 or not len(d) or len(d) % zones or d.shape != p.shape:
+        raise ValueError("Expected complete rings with matching demand and prices")
+    raw = cpu(d.astype(np.float32), p.astype(np.float32), iterations, first, zones)
     all_states = raw.transpose(0, 2, 3, 1).reshape(1, len(SIZES), *d.shape, 5)
     if first:
         # At any capacity up to the minimum load, all cheap units can

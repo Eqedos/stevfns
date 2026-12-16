@@ -1,4 +1,4 @@
-"""Parallel FP64 bound evaluation for the eight-zone benchmark."""
+"""Parallel FP64 bound evaluation for the ring benchmark."""
 
 import numba as nb
 import numpy as np
@@ -7,7 +7,7 @@ from linked import ZONES, cut_bounds
 
 
 @nb.njit(cache=True, parallel=True)
-def _chains(d, p, state, links):
+def _chains(d, p, state, links, zones):
     """Keep each storage chain local. Transfer decisions are already fixed."""
     rows, hours = d.shape
     plans = len(SIZES)
@@ -20,9 +20,9 @@ def _chains(d, p, state, links):
     for task in nb.prange(plans * rows):
         k = task // rows
         row = task % rows
-        start = row - row % ZONES
-        src = start + (row + ZONES - 1) % ZONES
-        dst = start + (row + 1) % ZONES
+        start = row - row % zones
+        src = start + (row + zones - 1) % zones
+        dst = start + (row + 1) % zones
         adjusted = np.empty(hours)
         intercept = slope = cost = 0.0
         valid = True
@@ -74,18 +74,20 @@ def _chains(d, p, state, links):
     return cuts, (base, peak, stock, flow)
 
 
-def fast_bounds(d, p, state, links):
+def fast_bounds(d, p, state, links, zones=ZONES):
     """Combine zones before maximizing price cuts, as in linked.bounds."""
     shape = (len(SIZES), *d.shape)
     if (
-        d.shape != p.shape
-        or d.shape[0] % ZONES
+        zones < 2
+        or not len(d)
+        or d.shape != p.shape
+        or d.shape[0] % zones
         or state.shape != (*shape, 4)
         or links.shape != shape
     ):
         raise ValueError("Inconsistent linked profiles or incomplete ring")
-    parts, schedule = _chains(d, p, state, links)
+    parts, schedule = _chains(d, p, state, links, zones)
     if not np.isfinite(parts).all():
         raise ValueError("Invalid bounds or infeasible dispatch repair")
     intercept, slope, costs = np.moveaxis(parts, -1, 0)
-    return cut_bounds(intercept, slope), costs.mean(axis=1), schedule
+    return cut_bounds(intercept, slope, zones), costs.mean(axis=1), schedule

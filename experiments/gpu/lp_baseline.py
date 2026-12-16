@@ -30,18 +30,20 @@ def distribution():
     return packages
 
 
-def plan(d, p, pool, solver="simplex", fee=FEE):
+def plan(d, p, pool, solver="simplex", fee=FEE, zones=ZONES):
     """Share one sparse matrix and reuse a basis per scenario across capacities."""
-    n = ZONES * d.shape[1]
-    scenarios = len(d) // ZONES
-    template = linked_matrices(d[:ZONES], p[:ZONES])
+    if zones < 2 or not len(d) or len(d) % zones or d.shape != p.shape:
+        raise ValueError("Expected complete rings with matching demand and prices")
+    n = zones * d.shape[1]
+    scenarios = len(d) // zones
+    template = linked_matrices(d[:zones], p[:zones], zones)
 
     def prepare(s):
-        region = slice(s * ZONES, (s + 1) * ZONES)
+        region = slice(s * zones, (s + 1) * zones)
         problem = template.copy()
         problem["b_eq"] = d[region].ravel()
         problem["c"] = template["c"].copy()
-        problem["c"][:n] = p[region].ravel() / ZONES
+        problem["c"][:n] = p[region].ravel() / zones
         problem["bounds"] = template["bounds"].copy()
         h = build_highs(problem)
         if h.setOptionValue("solver", solver) != hs.HighsStatus.kOk:
@@ -97,18 +99,17 @@ def plan(d, p, pool, solver="simplex", fee=FEE):
 
 def measure(report, solver, workers):
     settings = report["settings"]
-    if settings["zones"] != ZONES:
-        raise ValueError("Incompatible number of zones")
+    zones = settings["zones"]
     cases = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for case in report["cases"]:
             scenarios = case["scenarios"]
-            d, p = profiles(scenarios, settings["hours"], settings["seed"])
+            d, p = profiles(scenarios, settings["hours"], settings["seed"], zones)
             target = case["reference"]
             times = []
             for _ in range(settings["repeats"] + 1):
                 start = perf_counter()
-                k, value, history = plan(d, p, pool, solver, settings.get("fee", FEE))
+                k, value, history = plan(d, p, pool, solver, settings.get("fee", FEE), zones)
                 times.append(perf_counter() - start)
                 if k != target["choice"] or not abs(value - target["objective"]) < 1e-6:
                     raise RuntimeError("Planning answer differs from the reference")

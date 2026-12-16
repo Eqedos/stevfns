@@ -1,4 +1,4 @@
-"""Eight interconnected locations. A capacity decision adds k units per location."""
+"""A ring of interconnected locations. A capacity decision adds k units per location."""
 
 from time import perf_counter
 
@@ -12,32 +12,34 @@ from screen import repair
 ZONES = 8
 
 
-def profiles(scenarios, hours, seed=23):
+def profiles(scenarios, hours, seed=23, zones=ZONES):
+    if zones < 2 or scenarios < 1 or hours < 2:
+        raise ValueError("Expected complete rings with at least two zones and hours")
     rng = np.random.default_rng(seed)
     t = np.arange(hours)
-    shift = np.arange(ZONES)[None, :, None] * (np.pi / 4)
+    shift = np.arange(zones)[None, :, None] * (2 * np.pi / zones)
     demand = (
         5
         + 2.5 * np.sin(t * (np.pi / 12) + shift)
-        + rng.uniform(-0.8, 0.8, (scenarios, ZONES, hours))
+        + rng.uniform(-0.8, 0.8, (scenarios, zones, hours))
     )
     price = (
         1
         + 0.3 * np.cos(t * 0.043 + shift)
-        + rng.uniform(-0.05, 0.05, (scenarios, ZONES, hours))
+        + rng.uniform(-0.05, 0.05, (scenarios, zones, hours))
     )
     return demand.reshape(-1, hours), price.reshape(-1, hours)
 
 
-def neighbor(x, direction):
-    row = x.reshape(*x.shape[:-2], -1, ZONES, x.shape[-1])
+def neighbor(x, direction, zones=ZONES):
+    row = x.reshape(*x.shape[:-2], -1, zones, x.shape[-1])
     return np.roll(row, direction, axis=-2).reshape(x.shape)
 
 
-def linked_matrices(d, p):
+def linked_matrices(d, p, zones=ZONES):
     """One block of the linked dispatch LP per scenario, sharing no dispatch variables."""
     m, hours = d.shape
-    if not m or m % ZONES or hours < 2 or p.shape != d.shape:
+    if zones < 2 or not m or m % zones or hours < 2 or p.shape != d.shape:
         raise ValueError("Expected complete rings with matching demand and prices")
     n = d.size
     # Contiguous blocks of base generation, backup, stock and transfer.
@@ -65,7 +67,7 @@ def linked_matrices(d, p):
             grid[:, :-1].ravel(),
             grid[:, 1:].ravel(),
             nodes,
-            neighbor(grid, -1).ravel(),
+            neighbor(grid, -1, zones).ravel(),
         )
     )
     cols = np.concatenate((nodes, nodes + n, stock, stock, transfer, transfer))
@@ -74,9 +76,9 @@ def linked_matrices(d, p):
     return {"c": cost, "bounds": box, "A_eq": matrix, "b_eq": d.ravel()}
 
 
-def linked_costs(d, p, plans):
+def linked_costs(d, p, plans, zones=ZONES):
     """Exact LP per plan, reporting mean cost per zone across scenarios."""
-    problem = linked_matrices(d, p)
+    problem = linked_matrices(d, p, zones)
     n = d.size
     values = []
     for k in plans:
@@ -88,25 +90,25 @@ def linked_costs(d, p, plans):
     return np.array(values)
 
 
-def cut_bounds(common, slope):
+def cut_bounds(common, slope, zones=ZONES):
     # Candidate prices x target capacities x scenarios x zones.
     cuts = common[:, None, :] + slope[:, None, :] * SIZES[None, :, None]
     return (
-        cuts.reshape(len(SIZES), len(SIZES), -1, ZONES).mean(axis=-1).max(axis=0).mean(axis=-1)
+        cuts.reshape(len(common), len(SIZES), -1, zones).mean(axis=-1).max(axis=0).mean(axis=-1)
     )
 
 
-def bounds(d, p, block, links, return_schedule=False):
+def bounds(d, p, block, links, return_schedule=False, *, zones=ZONES):
     # Valid Lagrangian bound. Zone prices in the same scenario must stay together.
     lam = block[..., 3].astype(float)
     stock = block[..., :-1, 2].astype(float)
     slope = np.minimum(0, p - lam).sum(axis=-1)
     common = (d * lam + 10 * np.minimum(0, 5 - lam)).sum(axis=-1)
     common += 15 * np.minimum(0, lam[..., :-1] - ETA * lam[..., 1:]).sum(axis=-1)
-    common += 1.5 * np.minimum(0, 0.02 + lam - 0.98 * neighbor(lam, -1)).sum(axis=-1)
-    lower = cut_bounds(common, slope)
+    common += 1.5 * np.minimum(0, 0.02 + lam - 0.98 * neighbor(lam, -1, zones)).sum(axis=-1)
+    lower = cut_bounds(common, slope, zones)
     f = np.clip(links.astype(float), 0, 1.5)
-    adjusted = d + f - 0.98 * neighbor(f, 1)
+    adjusted = d + f - 0.98 * neighbor(f, 1, zones)
     base, peak, inventory = repair(adjusted, p, stock, return_schedule=True)
     upper = (p * base + 5 * peak + 0.02 * f).sum(axis=-1).mean(axis=1)
     if return_schedule:

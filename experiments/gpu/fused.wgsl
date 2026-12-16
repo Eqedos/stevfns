@@ -1,5 +1,8 @@
 // Each workgroup owns a full horizon or a tile. One lane handles an hour
 // across the ring. Only prices and extrapolated stock cross hour boundaries.
+const zones: u32 = ZONES_PLACEHOLDER;
+const packs: u32 = (zones + 3u) / 4u;
+const last: u32 = (zones - 1u) % 4u;
 const hours: u32 = HOURS_PLACEHOLDER;
 const iterations: u32 = ITERATIONS_PLACEHOLDER;
 const width: u32 = WIDTH_PLACEHOLDER;
@@ -17,22 +20,22 @@ struct State {
 @group(0) @binding(0) var<storage, read> profiles: array<vec2<f32>>;
 @group(0) @binding(1) var<storage, read_write> result: array<State>;
 @group(0) @binding(2) var<storage, read> previous: array<State>;
-var<workgroup> prices: array<vec4f, 2 * width>;
-var<workgroup> carry: array<vec4f, 2 * width>;
+var<workgroup> prices: array<vec4f, packs * width>;
+var<workgroup> carry: array<vec4f, packs * width>;
 
-// Pack zones 0..3 and 4..7 separately. Swizzles move each half around
-// the ring and one component crosses between halves at each boundary.
-struct Half {
+// Each vector holds up to four consecutive zones. The last pack may
+// have unused components. Only real zones take part in the ring.
+struct Pack {
     a: vec4f, b: vec4f, h: vec4f, y: vec4f, f: vec4f,
 }
-fn advance(t: u32, start: u32, plan: u32, can_store: bool, initial: array<Half, 2>) -> array<Half, 2> {
+fn advance(t: u32, start: u32, plan: u32, can_store: bool, initial: array<Pack, packs>) -> array<Pack, packs> {
     let k = vec4f(f32(plan));
     var state = initial;
-    var d: array<vec4f, 2>;
-    var p: array<vec4f, 2>;
-    var residual: array<vec4f, 2>;
-    var transfer: array<vec4f, 2>;
-    for (var z = 0u; z < 8u; z++) {
+    var d: array<vec4f, packs>;
+    var p: array<vec4f, packs>;
+    var residual: array<vec4f, packs>;
+    var transfer: array<vec4f, packs>;
+    for (var z = 0u; z < zones; z++) {
         let data = profiles[start + z * hours];
         d[z / 4u][z % 4u] = data.x;
         p[z / 4u][z % 4u] = data.y;
@@ -43,27 +46,33 @@ fn advance(t: u32, start: u32, plan: u32, can_store: bool, initial: array<Half, 
     let cap = vec4f(select(0.0, 15.0, can_store));
     let prev = (t + width - 1u) % width;
     for (var step = 0u; step < iterations; step++) {
-        prices[t] = state[0].y;
-        prices[t + width] = state[1].y;
+        for (var j = 0u; j < packs; j++) {
+            prices[j * width + t] = state[j].y;
+        }
         workgroupBarrier();
-        for (var j = 0u; j < 2u; j++) {
+        for (var j = 0u; j < packs; j++) {
             let i = j * width + t;
             let x = state[j];
             let a = clamp(x.a + (x.y - p[j]), vec4f(0.0), k);
             let b = clamp(x.b + (x.y - vec4f(5.0)), vec4f(0.0), vec4f(10.0));
             let future = prices[j * width + (t + 1u) % width];
             let h = clamp(x.h + (eta * future - x.y), vec4f(0.0), cap);
-            let dest = vec4f(x.y.yzw, state[1u - j].y.x);
+            var dest = vec4f(x.y.yzw, state[(j + 1u) % packs].y.x);
+            if (j + 1u == packs) {
+                dest[last] = state[0].y.x;
+            }
             let f = clamp(x.f + (0.98 * dest - x.y - vec4f(0.02)), vec4f(0.0), vec4f(1.5));
             transfer[j] = 2.0 * f - x.f;
             carry[i] = 2.0 * h - x.h;
             residual[j] = d[j] - 2.0 * (a + b) + x.a + x.b + (2.0 * h - x.h);
-            state[j] = Half(a, b, h, x.y, f);
+            state[j] = Pack(a, b, h, x.y, f);
         }
         workgroupBarrier();
-        for (var j = 0u; j < 2u; j++) {
+        for (var j = 0u; j < packs; j++) {
             var r = residual[j] - eta * carry[j * width + prev];
-            let src = vec4f(transfer[1u - j].w, transfer[j].xyz);
+            let from_prev = transfer[(j + packs - 1u) % packs].w;
+            let incoming = select(from_prev, transfer[packs - 1u][last], j == 0u);
+            let src = vec4f(incoming, transfer[j].xyz);
             r += transfer[j] - 0.98 * src;
             state[j].y += sigma * r;
         }
@@ -71,8 +80,8 @@ fn advance(t: u32, start: u32, plan: u32, can_store: bool, initial: array<Half, 
     return state;
 }
 
-fn write_state(offset: u32, state: array<Half, 2>) {
-    for (var z = 0u; z < 8u; z++) {
+fn write_state(offset: u32, state: array<Pack, packs>) {
+    for (var z = 0u; z < zones; z++) {
         let x = state[z / 4u];
         let j = z % 4u;
         result[offset + z * hours] = State(x.a[j], x.b[j], x.h[j], x.y[j], x.f[j]);
@@ -81,8 +90,8 @@ fn write_state(offset: u32, state: array<Half, 2>) {
 
 @compute @workgroup_size(width)
 fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) t: u32) {
-    let start = group.x * 8u * hours + t;
-    let state = advance(t, start, group.y, t + 1u < hours, array<Half, 2>());
+    let start = group.x * zones * hours + t;
+    let state = advance(t, start, group.y, t + 1u < hours, array<Pack, packs>());
     write_state(group.y * arrayLength(&profiles) + start, state);
 }
 
@@ -94,11 +103,11 @@ fn tiled(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
     let position = group.x * (width - 2u * halo) + t;
     let hour = max(position, halo) - halo;
     let valid = position >= halo && hour < hours;
-    let start = group.z * 8u * hours + min(hour, hours - 1u);
+    let start = group.z * zones * hours + min(hour, hours - 1u);
     let offset = group.y * arrayLength(&profiles) + start;
-    var initial: array<Half, 2>;
+    var initial: array<Pack, packs>;
     if (valid) {
-        for (var z = 0u; z < 8u; z++) {
+        for (var z = 0u; z < zones; z++) {
             let x = previous[offset + z * hours];
             let i = z / 4u;
             let j = z % 4u;

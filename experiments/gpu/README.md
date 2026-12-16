@@ -1,7 +1,7 @@
 # Benchmark a Radeon RX 9070 XT
 
-This experiment compares two ways to screen six investment plans for an
-eight-zone energy network. One runs threaded CPU code with Numba. The other
+This experiment compares two ways to screen six investment plans for a
+ring of energy zones. One runs threaded CPU code with Numba. The other
 runs a WGSL compute shader with wgpu. Both use the same FP64 checks and CPU
 network solver to finish the remaining plans, with a HiGHS fallback.
 These scripts are separate from the installable STEVFNs library.
@@ -38,9 +38,16 @@ uv run --locked --group gpu python experiments/gpu/benchmark.py --device "9070 X
 uv run --locked --group gpu python experiments/gpu/report.py benchmark-results/9070xt.json
 ```
 
-For up to 256 hours the benchmark runs all PDHG iterations in one GPU
-dispatch. Longer horizons use overlapping time tiles with up to 20
-iterations per dispatch. Use `--kernel step` to reproduce the original
+Pass `--zones 10` for a ten-zone ring. Eight is the default. Each location
+can transfer energy to the next, with the last connected to the first.
+The synthetic profiles spread the daily cycle evenly around the ring.
+Changing zone count changes the data, so use matching reference reports.
+
+The fused kernel runs all PDHG iterations in one GPU dispatch for up to
+256 hours with eight zones or 170 hours with ten. Longer horizons use
+overlapping time tiles with up to 20 iterations per dispatch. Both kernels
+handle 2 to 32 zones. Larger rings use the step kernel, subject to device
+buffer and dispatch limits. Use `--kernel step` to reproduce the original
 dispatch per iteration. The JSON records the selected kernel. The laptop
 reference files use the step kernel.
 `stress.py` compares the two kernels before checking the fused path
@@ -100,9 +107,9 @@ the processor model alongside the JSON if the OS exposes only a family ID.
 ## Get a complete operating schedule
 
 [solve_ring](ring.py) returns a standard `stevfns.Result` for the
-eight-zone model, including states, flows, costs and balances. Use a
-pair of arrays of shape `(scenarios * 8, hours)`, with contiguous groups
-of eight zones per scenario. The repair assumes demands in `[1.47, 8.5]`,
+ring model, including states, flows, costs and balances. Use a
+pair of arrays of shape `(scenarios * zones, hours)`, with each scenario's
+zones contiguous. The repair assumes demands in `[1.47, 8.5]`,
 base prices in `[0, 5]` and a nonnegative investment fee. These limits
 allow the backup generator to serve any load after clipping transfers.
 
@@ -111,19 +118,20 @@ From the repository root on Linux, use the following for the 9070 XT.
 ```sh
 STEVFNS_GPU="9070 XT" STEVFNS_BACKEND=Vulkan PYTHONPATH=experiments/gpu uv run --locked --group gpu python - <<'PY'
 from gpu import setup
-from linked import profiles, ZONES
+from linked import profiles
 from ring import solve_ring
 
-demand, price = profiles(4, 168)
-device, pipeline = setup(168, ZONES, fused_iterations=1000)
-result = solve_ring(demand, price, device=device, pipeline=pipeline)
+zones = 10
+demand, price = profiles(4, 168, zones=zones)
+device, pipeline = setup(168, zones, fused_iterations=1000)
+result = solve_ring(demand, price, zones=zones, device=device, pipeline=pipeline)
 print(result.objective, result.max_violation)
 print(result.states.xs("invest", level="process"))
 print(result.balances.head())
 PY
 ```
 
-For CPU screening, skip setup and call `solve_ring(demand, price)`.
+For CPU screening, skip setup and call `solve_ring(demand, price, zones=zones)`.
 This enables the CPU presolve described in [the method](method.md).
 Use `benchmark.py --cpu-only --presolve` to measure it separately.
 The matched CPU and GPU benchmark keeps the same six-plan screen on both
@@ -139,15 +147,15 @@ on first access. The table reports inventory at the end of each hour,
 received energy after losses, net inflow and probability-weighted
 operating cost. Add `plan.capacity * plan.fee * hours` for the investment.
 To get full STEVFNs results for successive profiles, reuse one `RingModel`
-for the same number of scenarios and hours. Each call refreshes the
+for the same number of scenarios, zones and hours. Each call refreshes the
 prices, demand and fee while preserving earlier results.
 
 ```python
 from ring import RingModel, plan_ring
 
-layout = RingModel(4, 168)
+layout = RingModel(4, 168, zones)
 for fee in (3.7, 3.9):
-    plan = plan_ring(demand, price, fee, device=device, pipeline=pipeline)
+    plan = plan_ring(demand, price, fee, zones=zones, device=device, pipeline=pipeline)
     print(plan.capacity, plan.objective, plan.hourly.head())
     result = layout.result(plan)  # Optional full graph and independent verification
 ```
