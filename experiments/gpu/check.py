@@ -6,9 +6,10 @@ import numpy as np
 from adapters import select
 from compare import cuts, fixed_costs
 from dispatch import SIZES, data
+from fast_bounds import fast_bounds
 from forest import finish, topology
 from gpu import supports_fusion
-from linked import ZONES, linked_costs, linked_matrices, profiles
+from linked import ZONES, bounds, linked_costs, linked_matrices, profiles
 from screen import screen
 from split import split_trial
 from storage import inventory_dp
@@ -54,6 +55,21 @@ def check_models():
     assert abs(value - table.min()) < 1e-6
 
 
+def check_bounds():
+    rng = np.random.default_rng(81)
+    for hours in (2, 17, 168):
+        d, p = profiles(3, hours)
+        raw = rng.uniform(-1, 7, (len(SIZES), *d.shape, 5)).astype(np.float32)
+        state, links = raw[..., :4], raw[..., 4]
+        expected = bounds(d, p, state, links, return_schedule=True)
+        actual = fast_bounds(d, p, state, links)
+        for a, b in zip((*actual[:2], *actual[2]), (*expected[:2], *expected[2]), strict=True):
+            np.testing.assert_allclose(a, b, atol=1e-10, rtol=0)
+    state[0, 0, 0, 3] = np.nan
+    with np.testing.assert_raises(ValueError):
+        fast_bounds(d, p, state, links)
+
+
 def check_forest():
     d, p = profiles(1, 24)
     exact = linked_costs(d, p, SIZES)
@@ -88,5 +104,6 @@ if __name__ == "__main__":
         raise SystemExit("Run without -O so assertions are active")
     check_adapters()
     check_models()
+    check_bounds()
     check_forest()
     print("Adapter selection, storage, bounds and linked dispatch checks passed.")

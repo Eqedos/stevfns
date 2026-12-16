@@ -64,6 +64,14 @@ def linked_costs(d, p, plans):
     return np.array(values)
 
 
+def cut_bounds(common, slope):
+    # Candidate prices x target capacities x scenarios x zones.
+    cuts = common[:, None, :] + slope[:, None, :] * SIZES[None, :, None]
+    return (
+        cuts.reshape(len(SIZES), len(SIZES), -1, ZONES).mean(axis=-1).max(axis=0).mean(axis=-1)
+    )
+
+
 def bounds(d, p, block, links, return_schedule=False):
     # Valid Lagrangian bound. Zone prices in the same scenario must stay together.
     lam = block[..., 3].astype(float)
@@ -72,11 +80,7 @@ def bounds(d, p, block, links, return_schedule=False):
     common = (d * lam + 10 * np.minimum(0, 5 - lam)).sum(axis=-1)
     common += 15 * np.minimum(0, lam[..., :-1] - ETA * lam[..., 1:]).sum(axis=-1)
     common += 1.5 * np.minimum(0, 0.02 + lam - 0.98 * neighbor(lam, -1)).sum(axis=-1)
-    # Candidate prices x target capacities x scenarios x zones.
-    cuts = common[:, None, :] + slope[:, None, :] * SIZES[None, :, None]
-    lower = (
-        cuts.reshape(len(SIZES), len(SIZES), -1, ZONES).mean(axis=-1).max(axis=0).mean(axis=-1)
-    )
+    lower = cut_bounds(common, slope)
     f = np.clip(links.astype(float), 0, 1.5)
     adjusted = d + f - 0.98 * neighbor(f, 1)
     base, peak, inventory = repair(adjusted, p, stock, return_schedule=True)
