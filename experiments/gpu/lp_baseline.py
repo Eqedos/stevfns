@@ -30,7 +30,7 @@ def distribution():
     return packages
 
 
-def plan(d, p, pool, solver="simplex"):
+def plan(d, p, pool, solver="simplex", fee=FEE):
     """Share one sparse matrix and reuse a basis per scenario across capacities."""
     n = ZONES * d.shape[1]
     scenarios = len(d) // ZONES
@@ -74,7 +74,7 @@ def plan(d, p, pool, solver="simplex"):
             raise RuntimeError(f"Failed primal-dual check at capacity {k}")
         return cost, dual, np.minimum(0, reduced[:n]).sum()
 
-    investment = FEE * d.shape[1] * SIZES
+    investment = fee * d.shape[1] * SIZES
     incumbent, choice = np.inf, None
     # Nonnegative operating costs for the benchmark profiles.
     lower = np.zeros((scenarios, len(SIZES)))
@@ -108,7 +108,7 @@ def measure(report, solver, workers):
             times = []
             for _ in range(settings["repeats"] + 1):
                 start = perf_counter()
-                k, value, history = plan(d, p, pool, solver)
+                k, value, history = plan(d, p, pool, solver, settings.get("fee", FEE))
                 times.append(perf_counter() - start)
                 if k != target["choice"] or not abs(value - target["objective"]) < 1e-6:
                     raise RuntimeError("Planning answer differs from the reference")
@@ -159,7 +159,10 @@ def main():
         "workers": workers,
         "threads_per_solver": 1,
         "openblas_num_threads": os.getenv("OPENBLAS_NUM_THREADS"),
-        "settings": {k: settings[k] for k in ("seed", "zones", "hours", "repeats")},
+        "settings": {
+            "fee": settings.get("fee", FEE),
+            **{k: settings[k] for k in ("seed", "zones", "hours", "repeats")},
+        },
         "cases": measure(report, args.solver, workers),
     }
     save_report(args.output, result)
