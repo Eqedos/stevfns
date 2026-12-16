@@ -8,9 +8,10 @@ import numpy as np
 from compare import cuts
 from dispatch import FEE, SIZES
 from end_to_end import host_engine
+from fast_bounds import fast_bounds
 from forest import finish, topology
 from gpu import setup, steps
-from linked import ZONES, bounds, linked_matrices, profiles
+from linked import ZONES, linked_matrices, profiles
 from polish import polish
 
 
@@ -32,7 +33,7 @@ def split_trial(
         states, links = steps(device, pipeline, d, p, (iterations,), linked=True)
     else:
         states, links = engine(d, p, iterations)
-    lower, upper, schedule = bounds(d, p, states[0], links[0], return_schedule=True)
+    lower, upper, schedule = fast_bounds(d, p, states[0], links[0])
     build = fee * d.shape[1] * SIZES
     keep = SIZES[lower + build <= min(upper + build) + 1e-6]
     mid = perf_counter()

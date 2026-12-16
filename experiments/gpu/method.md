@@ -46,7 +46,10 @@ See [validate.py](validate.py) for the same construction with the public API.
    the updated demand remains between zero and backup capacity. Work
    backwards to determine how much stock future demand can absorb, then
    forwards to construct feasible storage and generation. This gives an
-   upper bound. New assets or different limits require their own repair.
+   upper bound. The [parallel version](fast_bounds.py) evaluates both
+   bounds in FP64 using one task per plan, scenario and zone. It computes
+   adjusted demand and headroom together, then reuses the headroom buffer
+   for the repaired inventory. New assets or different limits require their own repair.
 4. **Eliminate.** Drop a candidate only if its lower bound exceeds the best
    feasible upper bound by more than the numerical tolerance. Keep ties.
    Repeat the same complete scenario checks on the surviving plans.
