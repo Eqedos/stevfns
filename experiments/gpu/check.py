@@ -61,6 +61,7 @@ def check_reporting():
         args = [
             "benchmark.py",
             "--cpu-only",
+            "--presolve",
             "--scenarios",
             "1",
             "--hours",
@@ -84,6 +85,7 @@ def check_reporting():
         report = json.loads(output.read_text(encoding="utf-8"))
         assert report["gpu"] is None
         assert report["settings"]["fee"] == 4.1
+        assert report["settings"]["presolve"]
         case = report["cases"][0]
         assert case["reference"]["choice"] == 0
         assert "gpu" not in case
@@ -326,6 +328,30 @@ def check_hourly():
         RingModel(1, 24).result(plan)
 
 
+def check_presolve():
+    d, p = profiles(2, 24, seed=37)
+    exact = linked_costs(d, p, SIZES)
+    # The no-build bound is exact when the fee exceeds possible savings.
+    with patch("split.fast_bounds", side_effect=AssertionError("screen ran")):
+        plan = plan_ring(d, p, 4.5)
+    assert plan.capacity == 0
+    assert abs(plan.objective - exact[0]) < 1e-6
+    np.testing.assert_array_equal(plan.hourly["peak"], d.ravel())
+    for fee in (0.0, 3.7, 3.9, 5.0 - p.mean()):
+        costs = exact + fee * 24 * SIZES
+        plan = plan_ring(d, p, fee)
+        assert abs(plan.objective - costs.min()) < 1e-6
+        assert abs(plan.objective - costs[plan.capacity]) < 1e-6
+        assert plan.hourly["net_inflow"].abs().max() < 1e-6
+        if fee == 0.0:
+            assert plan.capacity == SIZES[-1]
+    # A high minimum load makes several generation levels analytic.
+    d.fill(6.0)
+    plan = plan_ring(d, p, fee=1.0)
+    assert plan.capacity == 5
+    assert abs(plan.objective - (5 * 24 + (p * 5 + 5).sum() / len(d))) < 1e-6
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O so assertions are active")
@@ -337,5 +363,6 @@ if __name__ == "__main__":
     check_certificate()
     check_split()
     check_hourly()
+    check_presolve()
     check_reporting()
     print("Adapter selection, storage, bounds and linked dispatch checks passed.")

@@ -125,6 +125,7 @@ def plan_ring(
             iterations=iterations,
             fee=fee,
             dispatch_out=dispatch,
+            presolve=device is None,
         )
 
     for array in (d, p, dispatch):
