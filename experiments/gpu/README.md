@@ -59,6 +59,17 @@ use overlapping windows to propose a solution. Every accepted dispatch
 must pass checks over the entire horizon, including storage between windows.
 Use `--workers 1` to benchmark a single scenario without this step.
 
+Use `--adaptive` to compare two ways to solve the same planning problem
+with less work. Both screen capacities with feasible inventory schedules
+and price bounds. The CPU uses these schedules directly, while the GPU
+runs PDHG only for surviving plans. This compares algorithms. Omit
+`--adaptive` for identical PDHG work on both devices. The JSON records the
+choice. A capacity that can be ruled out up front may need no GPU work.
+
+```sh
+uv run --locked --group gpu python experiments/gpu/benchmark.py --adaptive --zones 10 --workers 8 --scenarios 4 16 64 --device "9070 XT" --backend Vulkan --output benchmark-results/adaptive-ten.json
+```
+
 An existing output file is preserved. Choose a fresh name for a rerun.
 If Vulkan is unavailable on Windows but the card appears under D3D12, try
 `--backend D3D12` and label the API difference. Other GPU scripts accept
@@ -133,6 +144,7 @@ PY
 
 For CPU screening, skip setup and call `solve_ring(demand, price, zones=zones)`.
 This enables the CPU presolve described in [the method](method.md).
+Pass `adaptive=True` to `plan_ring` or `solve_ring` for adaptive planning.
 Use `benchmark.py --cpu-only --presolve` to measure it separately.
 The matched CPU and GPU benchmark keeps the same six-plan screen on both
 devices, even when the investment decision could be proved up front.

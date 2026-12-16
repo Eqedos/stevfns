@@ -81,6 +81,7 @@ def plan_ring(
     iterations: int = 1000,
     workers: int = 4,
     zones: int = ZONES,
+    adaptive: bool = False,
 ) -> RingPlan:
     """Solve complete equally weighted rings and return a compact hourly plan.
 
@@ -129,7 +130,8 @@ def plan_ring(
             iterations=iterations,
             fee=fee,
             dispatch_out=dispatch,
-            presolve=device is None,
+            presolve=device is None and not adaptive,
+            adaptive=adaptive,
             workers=workers,
             zones=zones,
         )
@@ -211,6 +213,7 @@ def solve_ring(
     iterations: int = 1000,
     workers: int = 4,
     zones: int = ZONES,
+    adaptive: bool = False,
 ) -> st.Result:
     """Build and verify a one-off STEVFNs result for these profiles."""
     plan = plan_ring(
@@ -222,5 +225,6 @@ def solve_ring(
         iterations=iterations,
         workers=workers,
         zones=zones,
+        adaptive=adaptive,
     )
     return RingModel(len(plan.dispatch), plan.demand.shape[1], plan.zones).result(plan)

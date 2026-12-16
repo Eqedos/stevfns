@@ -39,8 +39,8 @@ def compare(reference, run):
     if not run.get("gpu") or not reference.get("gpu"):
         raise ValueError("GPU comparisons require a GPU run in both reports")
     # Reports before the fee option used a fixed investment cost.
-    expected = {"fee": 3.9, **reference["settings"]}
-    actual = {"fee": 3.9, **run["settings"]}
+    expected = {"fee": 3.9, "adaptive": False, "presolve": False, **reference["settings"]}
+    actual = {"fee": 3.9, "adaptive": False, "presolve": False, **run["settings"]}
     for name, value in expected.items():
         if actual.get(name) != value:
             raise ValueError(f"Nonmatching setting {name}. Run with the reference defaults.")
