@@ -39,9 +39,10 @@ uv run --locked --group gpu python experiments/gpu/report.py benchmark-results/9
 ```
 
 For up to 256 hours the benchmark runs all PDHG iterations in one GPU
-dispatch. Pass `--kernel step` to reproduce the original dispatch per
-iteration, which remains the default for longer horizons. The JSON records
-the selected kernel. The laptop reference files use the step kernel.
+dispatch. Longer horizons use overlapping time tiles with up to 20
+iterations per dispatch. Use `--kernel step` to reproduce the original
+dispatch per iteration. The JSON records the selected kernel. The laptop
+reference files use the step kernel.
 `stress.py` compares the two kernels before checking the fused path
 against exhaustive dispatch. The default `--finish forest` uses a dual
 simplex solver for this bounded network. Pass `--finish highs` to use
@@ -144,6 +145,15 @@ for fee in (3.7, 3.9):
 ```
 
 ## Optional scaling and validation
+
+A full year keeps storage linked throughout all 8,760 hours. Use
+`tiled_iterations=1000` instead of `fused_iterations=1000` in the
+Python example for a long horizon. For a checked full-year comparison
+from the command line, run
+
+```sh
+uv run --locked --group gpu python experiments/gpu/benchmark.py --device "9070 XT" --backend Vulkan --scenarios 1 --hours 8760 --repeat 5 --output benchmark-results/year.json
+```
 
 A larger run tests whether more scenarios amortize device overhead. The
 independent CPU reference may take considerably longer than the GPU pass.

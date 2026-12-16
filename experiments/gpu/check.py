@@ -19,7 +19,7 @@ from dispatch import SIZES, check, data
 from end_to_end import host_engine
 from fast_bounds import fast_bounds
 from forest import _certify, finish, topology
-from gpu import supports_fusion
+from gpu import TILE_WIDTH, TiledPipeline, supports_fusion, tile_schedule
 from linked import ZONES, bounds, linked_costs, linked_matrices, profiles
 from ring import RingModel, plan_ring, solve_ring
 from screen import screen
@@ -143,6 +143,36 @@ def check_models():
         solve_ring(d, p, device=object())
     with np.testing.assert_raises(ValueError):
         solve_ring(d, np.full_like(p, np.nan))
+
+
+def check_tiling():
+    for hours in (2, 216, 217, 720, 8760):
+        for count in (1, 19, 20, 21, 43, 1000):
+            schedule = tile_schedule(hours, count)
+            assert sum(halo * repeat for halo, repeat, _ in schedule) == count
+            for halo, _, tiles in schedule:
+                core = TILE_WIDTH - 2 * halo
+                assert (tiles - 1) * core < hours <= tiles * core
+
+    # Simulate a device that fits one full scenario per buffer. The final
+    # lane order must remain plan-major with scenario, zone, hour nested.
+    d, p = profiles(3, 17)
+    pipeline = TiledPipeline((), 17, ZONES, 20)
+    size = 17 * ZONES * len(SIZES) * 20
+    device = SimpleNamespace(limits={"max-storage-buffer-binding-size": size})
+
+    def batch(device, demand, price):
+        assert demand.shape == (ZONES, 17)
+        return np.broadcast_to(demand[..., None], (1, len(SIZES), ZONES, 17, 5))
+
+    with patch.object(TiledPipeline, "_batch", side_effect=batch) as calls:
+        states, links = pipeline.run(device, d, p)
+        assert calls.call_count == 3
+        np.testing.assert_array_equal(states[0, 2, ..., 0], d.astype(np.float32))
+        np.testing.assert_array_equal(links[0, 4], d.astype(np.float32))
+    device.limits["max-storage-buffer-binding-size"] -= 1
+    with np.testing.assert_raises(ValueError):
+        pipeline.run(device, d, p)
 
 
 def check_bounds():
@@ -297,6 +327,7 @@ if __name__ == "__main__":
         raise SystemExit("Run without -O so assertions are active")
     check_adapters()
     check_models()
+    check_tiling()
     check_bounds()
     check_forest()
     check_certificate()

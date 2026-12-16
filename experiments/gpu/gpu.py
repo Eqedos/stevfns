@@ -1,6 +1,7 @@
 """Time complete GPU screening passes and check bounds against HiGHS."""
 
 import os
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
@@ -13,6 +14,8 @@ from dispatch import FEE, SIZES, data
 from screen import price_bounds, repair, screen
 
 CHECKS = (10, 30, 100, 200, 300)
+TILE_WIDTH = 256
+TILE_STEPS = 20
 
 
 # WebGPU's default limits allow 256 invocations and 16 KiB of shared memory.
@@ -62,7 +65,95 @@ class FusedPipeline:
         return out[..., :4], out[..., 4]
 
 
-def setup(hours, zones=1, adapter=None, *, fused_iterations=None):
+def tile_schedule(hours, iterations):
+    """Return (steps per dispatch, dispatches, time tiles) for each pass."""
+    if hours < 2 or iterations < 1:
+        raise ValueError("Expected at least two hours and a positive iteration count")
+    full, tail = divmod(iterations, TILE_STEPS)
+    parts = []
+    for halo, count in ((TILE_STEPS, full), (tail, 1)):
+        if count and halo:
+            stride = TILE_WIDTH - 2 * halo
+            parts.append((halo, count, (hours + stride - 1) // stride))
+    return parts
+
+
+@dataclass(frozen=True)
+class TiledPipeline:
+    """Run overlapping time tiles. Batch only independent scenarios."""
+
+    passes: tuple[tuple[wgpu.GPUComputePipeline, int, int], ...]
+    hours: int
+    zones: int
+    iterations: int
+
+    def run(self, device, demand, price):
+        rows, hours = demand.shape
+        if not rows or hours != self.hours or rows % self.zones or demand.shape != price.shape:
+            raise ValueError("Expected matching profiles with complete rings of zones")
+        # Keep submissions small on a display adapter. Each scenario includes
+        # all plans, all eight zones and every hour in the horizon.
+        limit = device.limits["max-storage-buffer-binding-size"]
+        size = hours * self.zones * len(SIZES) * 20
+        if size > limit:
+            raise ValueError("A complete scenario exceeds the device's storage buffer limit")
+        batch = max(1, min(limit, 16 * 1024**2) // size) * self.zones
+        if rows <= batch:
+            out = self._batch(device, demand, price)
+        else:
+            out = np.empty((1, len(SIZES), rows, hours, 5), np.float32)
+            for start in range(0, rows, batch):
+                sl = slice(start, start + batch)
+                out[:, :, sl] = self._batch(device, demand[sl], price[sl])
+        return out[..., :4], out[..., 4]
+
+    def _batch(self, device, demand, price):
+        rows, hours = demand.shape
+        packed = np.stack((demand, price), axis=-1, dtype=np.float32)
+        usage = wgpu.BufferUsage
+        with ExitStack() as cleanup:
+            profiles = device.create_buffer_with_data(data=packed, usage=usage.STORAGE)
+            cleanup.callback(profiles.destroy)
+            states = []
+            for _ in range(2):
+                buf = device.create_buffer(
+                    size=demand.size * len(SIZES) * 20,
+                    usage=usage.STORAGE | usage.COPY_SRC | usage.COPY_DST,
+                )
+                cleanup.callback(buf.destroy)
+                states.append(buf)
+            encoder = device.create_command_encoder()
+            encoder.clear_buffer(states[0])
+            current = 0
+            for pipeline, count, tiles in self.passes:
+                groups = [
+                    device.create_bind_group(
+                        layout=pipeline.get_bind_group_layout(0),
+                        entries=[
+                            {"binding": 0, "resource": {"buffer": profiles}},
+                            {"binding": 1, "resource": {"buffer": states[1 - i]}},
+                            {"binding": 2, "resource": {"buffer": states[i]}},
+                        ],
+                    )
+                    for i in range(2)
+                ]
+                compute = encoder.begin_compute_pass()
+                compute.set_pipeline(pipeline)
+                for _ in range(count):
+                    compute.set_bind_group(0, groups[current])
+                    compute.dispatch_workgroups(tiles, len(SIZES), rows // self.zones)
+                    current = 1 - current
+                compute.end()
+            device.queue.submit([encoder.finish()])
+            raw = device.queue.read_buffer(states[current])
+        return np.frombuffer(raw, dtype=np.float32).reshape(1, len(SIZES), rows, hours, 5)
+
+
+def setup(hours, zones=1, adapter=None, *, fused_iterations=None, tiled_iterations=None):
+    if tiled_iterations is not None and (
+        fused_iterations is not None or zones != 8 or hours < 2 or tiled_iterations < 1
+    ):
+        raise ValueError("Unsupported tiled dimensions or iteration count")
     if fused_iterations is not None and (
         not supports_fusion(hours, zones) or fused_iterations < 1
     ):
@@ -76,16 +167,29 @@ def setup(hours, zones=1, adapter=None, *, fused_iterations=None):
     print(adapter.info["device"], adapter.info["backend_type"])
     device = adapter.request_device_sync()
     shader = "linked.wgsl" if zones > 1 else "step.wgsl"
-    if fused_iterations is not None:
+    if fused_iterations is not None or tiled_iterations is not None:
         shader = "fused.wgsl"
     text = Path(__file__).with_name(shader).read_text(encoding="utf-8")
     text = text.replace("ZONES_PLACEHOLDER", f"{zones}u")
-    if fused_iterations is not None:
-        text = text.replace("ITERATIONS_PLACEHOLDER", f"{fused_iterations}u")
-    module = device.create_shader_module(code=text.replace("HOURS_PLACEHOLDER", f"{hours}u"))
-    pipeline = device.create_compute_pipeline(
-        layout="auto", compute={"module": module, "entry_point": "main"}
-    )
+    text = text.replace("HOURS_PLACEHOLDER", f"{hours}u")
+
+    def compile_shader(count, halo=0):
+        code = text.replace("ITERATIONS_PLACEHOLDER", f"{count}u")
+        code = code.replace("WIDTH_PLACEHOLDER", f"{TILE_WIDTH if halo else hours}u")
+        code = code.replace("HALO_PLACEHOLDER", f"{halo}u")
+        module = device.create_shader_module(code=code)
+        entry = "tiled" if halo else "main"
+        return device.create_compute_pipeline(
+            layout="auto", compute={"module": module, "entry_point": entry}
+        )
+
+    if tiled_iterations is not None:
+        passes = tuple(
+            (compile_shader(halo, halo), count, tiles)
+            for halo, count, tiles in tile_schedule(hours, tiled_iterations)
+        )
+        return device, TiledPipeline(passes, hours, zones, tiled_iterations)
+    pipeline = compile_shader(fused_iterations)
     if fused_iterations is not None:
         pipeline = FusedPipeline(pipeline, hours, zones, fused_iterations)
     return device, pipeline
@@ -93,7 +197,7 @@ def setup(hours, zones=1, adapter=None, *, fused_iterations=None):
 
 def steps(device, pipeline, demand, price, checkpoints, linked=False):
     """Start from zero. Allocate, transfer, dispatch and read back checkpoints."""
-    if isinstance(pipeline, FusedPipeline):
+    if isinstance(pipeline, (FusedPipeline, TiledPipeline)):
         if not linked or tuple(checkpoints) != (pipeline.iterations,):
             raise ValueError("A fused run needs its single compiled linked checkpoint")
         return pipeline.run(device, demand, price)

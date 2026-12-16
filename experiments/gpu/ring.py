@@ -9,7 +9,7 @@ import pandas as pd
 import wgpu
 from dispatch import ETA, FEE
 from end_to_end import host_engine
-from gpu import FusedPipeline
+from gpu import FusedPipeline, TiledPipeline
 from linked import ZONES
 from numpy.typing import NDArray
 from split import split_trial
@@ -75,7 +75,7 @@ def plan_ring(
     fee: float = FEE,
     *,
     device: wgpu.GPUDevice | None = None,
-    pipeline: FusedPipeline | wgpu.GPUComputePipeline | None = None,
+    pipeline: FusedPipeline | TiledPipeline | wgpu.GPUComputePipeline | None = None,
     iterations: int = 1000,
     workers: int = 4,
 ) -> RingPlan:
@@ -193,7 +193,7 @@ def solve_ring(
     fee: float = FEE,
     *,
     device: wgpu.GPUDevice | None = None,
-    pipeline: FusedPipeline | wgpu.GPUComputePipeline | None = None,
+    pipeline: FusedPipeline | TiledPipeline | wgpu.GPUComputePipeline | None = None,
     iterations: int = 1000,
     workers: int = 4,
 ) -> st.Result:
