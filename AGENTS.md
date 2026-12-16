@@ -26,3 +26,5 @@
 - Keep solver imports inside adapters. Backends must reject unsupported rules
   without relaxing them, preserve column and row ordering, and return only
   optimal solutions. Network.optimize independently checks primal feasibility.
+- Group repeated CVXPY expressions by tree structure and constant sign. Test
+  that grouped rows restore original dual ordering and preserve integer masks.

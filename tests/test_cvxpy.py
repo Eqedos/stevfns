@@ -78,3 +78,35 @@ def test_fixed_network_and_statuses():
         n.optimize()
     with pytest.raises(st.OptimizationError, match="UNKNOWN"):
         n.optimize(backend=st.CVXPYBackend("UNKNOWN"))
+
+
+def test_vectorized_cost_sign_check_identifies_bad_time():
+    n = st.Network([1, 2, 3])
+    prices = st.Parameter(lambda t, s: -1 if t == 2 else 3)
+    n.add_process("plant", cost=prices * st.State("power") ** 2)
+    with pytest.raises(st.UnsupportedModelError, match=r"plant.*2.*convex"):
+        n.optimize()
+
+
+def test_vectorized_quadratic_cost_with_weighted_duals():
+    n = st.Network(range(500), scenarios={"normal": 0.75, "peak": 0.25})
+    x = st.State("power", upper=5)
+    demand = st.Parameter(lambda t, s: (2 if s == "peak" else 1) + t % 2)
+    n.add_process("supply", outputs={"grid": x}, cost=x**2, limits=[x - 4])
+    n.add_process("load", inputs={"grid": demand})
+    result = n.optimize()
+    assert result.objective == pytest.approx(250 * (0.75 * (1 + 4) + 0.25 * (4 + 9)))
+    prices = result.balances["dual"]
+    assert prices["normal", "grid", 4] == pytest.approx(1.5, abs=1e-5)
+    assert prices["peak", "grid", 5] == pytest.approx(1.5, abs=1e-5)
+    assert prices["normal", "grid", 5] == pytest.approx(3, abs=1e-5)
+
+
+def test_discrete_and_continuous_components_in_same_vector():
+    n = st.Network([1, 2, 3])
+    units = st.State("units", kind="integer")
+    y = st.State("fraction")
+    n.add_process("plant", cost=units + y, limits=[1.5 - units, 1.5 - y])
+    result = n.optimize()
+    assert result.objective == pytest.approx(10.5)
+    assert result.states["value"].tolist() == pytest.approx([1.5, 2] * 3)
