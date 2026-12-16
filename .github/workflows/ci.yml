@@ -35,6 +35,9 @@ jobs:
       - run: uv run --locked ruff check .
       - run: uv run --locked mypy
       - run: uv run --locked pytest --cov
+      - name: Test optional experiment logic on CPU
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        run: uv run --locked --group gpu python experiments/gpu/check.py
       - name: Build and test installed wheel
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
         run: |

@@ -14,6 +14,8 @@
   optional `gpu` group. Never require an adapter to import or test the library.
   Keep generated reports under `benchmark-results/` and publish timings only
   with the adapter, warm-up policy, timing boundaries and accuracy checks.
+  Run `uv run --locked --group gpu python experiments/gpu/check.py` for
+  hardware-independent checks. A requested GPU must match the adapter used.
 
 ## Model conventions
 
