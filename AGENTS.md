@@ -7,6 +7,9 @@
   `uv run pytest --cov` before handing off. Keep the lockfile in sync.
 - Update this file whenever a change establishes a durable design rule or alters
   the development workflow. Keep usage examples in the README and examples folder.
+- Keep CI's versions and supported Python range consistent with pyproject.toml.
+  Check `uv build --no-sources` and a clean wheel install after packaging changes.
+  Exercise runnable examples in tests and compare both backends on shared models.
 
 ## Model conventions
 
