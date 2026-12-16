@@ -1,7 +1,7 @@
 """Generate provisional dispatches in parallel for long storage chains."""
 
 import numpy as np
-from forest import _solve
+from forest import PIVOTS_PER_NODE, _solve
 from layout import boxes, layout
 from linked import ZONES
 
@@ -52,7 +52,9 @@ def proposals(pool, workers, d, p, states, links, keep, zones=ZONES):
         )
         cost = template.cost.copy()
         cost[:n] = p[region, sl].ravel() / zones
-        answer = _solve(graph, d[region, sl].ravel(), cost, bounds[k], hint, 2 * n)
+        answer = _solve(
+            graph, d[region, sl].ravel(), cost, bounds[k], hint, PIVOTS_PER_NODE * n
+        )
         return left, answer
 
     # Start with the larger, usually more expensive capacity. Each worker

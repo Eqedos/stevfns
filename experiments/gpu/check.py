@@ -286,10 +286,18 @@ def check_forest():
     check(blocked, solution)
     np.testing.assert_array_equal(solution[-d.size :], 0.0)
 
-    # A completely uninformative screen retains every plan. The last
-    # plan exhausts the pivot budget and needs the verified LP fallback.
+    # A large build can require several pivots per node. Always reject
+    # the partial solve when the caller provides a smaller budget.
     problem["bounds"][: d.size, 1] = 5
-    assert finish(problem, graph, hint) is None
+    assert finish(problem, graph, hint, limit=2 * d.size) is None
+    value = finish(problem, graph, hint)
+    if value is not None:
+        assert abs(value - exact[5]) < 1e-6
+    d_week, p_week = profiles(1, 168)
+    with patch("split.polish", side_effect=AssertionError("unexpected LP fallback")):
+        full = plan_ring(d_week, p_week, 0, adaptive=True)
+    assert full.capacity == 5
+    assert abs(full.objective - linked_costs(d_week, p_week, [5])[0]) < 1e-6
 
     def zeros(demand, price, iterations):
         shape = (1, len(SIZES), *demand.shape)
@@ -297,7 +305,9 @@ def check_forest():
 
     for fee in (0.0, 3.9, (exact[3] - exact[4]) / 24):
         out = np.full((1, len(hint)), np.nan)
-        k, value, _ = split_trial(None, None, d, p, engine=zeros, fee=fee, dispatch_out=out)
+        with patch("split.dispatch", return_value=None) as failed:
+            k, value, _ = split_trial(None, None, d, p, engine=zeros, fee=fee, dispatch_out=out)
+            assert failed.called
         problem["bounds"][: d.size, 1] = k
         check(problem, out[0])
         assert abs(problem["c"] @ out[0] - exact[k]) < 1e-6
