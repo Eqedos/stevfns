@@ -14,6 +14,7 @@ from split import split_trial
 
 def check_fusion():
     """Compare every lane before the LP finish could hide a shader error."""
+    plans = np.array([5, 1, 3])
     for zones, hours, count in (
         (2, 2, 1),
         (3, 37, 31),
@@ -33,6 +34,9 @@ def check_fusion():
         d, p = profiles(2, hours, zones=zones)
         device, pipeline = setup(hours, zones)
         expected = steps(device, pipeline, d, p, (count,), linked=True)
+        partial = steps(device, pipeline, d, p, (count,), linked=True, plans=plans)
+        for subset, full in zip(partial, expected, strict=True):
+            np.testing.assert_array_equal(subset, full[:, plans])
         device.destroy()
         fits = supports_fusion(hours, zones)
         options = [{"fused_iterations": count}] if fits else []
@@ -41,6 +45,9 @@ def check_fusion():
         for settings in options:
             device, pipeline = setup(hours, zones, **settings)
             actual = steps(device, pipeline, d, p, (count,), linked=True)
+            partial = steps(device, pipeline, d, p, (count,), linked=True, plans=plans)
+            for subset, full in zip(partial, actual, strict=True):
+                np.testing.assert_array_equal(subset, full[:, plans])
             device.destroy()
             for observed, reference in zip(actual, expected, strict=True):
                 np.testing.assert_allclose(

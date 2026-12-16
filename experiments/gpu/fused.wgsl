@@ -17,7 +17,12 @@ struct State {
     price: f32,
     flow: f32,
 }
-@group(0) @binding(0) var<storage, read> profiles: array<vec2<f32>>;
+// The prefix maps compact workgroup indices to original capacities.
+struct Profiles {
+    plans: array<u32, 6>,
+    data: array<vec2f>,
+}
+@group(0) @binding(0) var<storage, read> profiles: Profiles;
 @group(0) @binding(1) var<storage, read_write> result: array<State>;
 @group(0) @binding(2) var<storage, read> previous: array<State>;
 var<workgroup> prices: array<vec4f, packs * width>;
@@ -36,7 +41,7 @@ fn advance(t: u32, start: u32, plan: u32, can_store: bool, initial: array<Pack, 
     var residual: array<vec4f, packs>;
     var transfer: array<vec4f, packs>;
     for (var z = 0u; z < zones; z++) {
-        let data = profiles[start + z * hours];
+        let data = profiles.data[start + z * hours];
         d[z / 4u][z % 4u] = data.x;
         p[z / 4u][z % 4u] = data.y;
     }
@@ -91,8 +96,8 @@ fn write_state(offset: u32, state: array<Pack, packs>) {
 @compute @workgroup_size(width)
 fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) t: u32) {
     let start = group.x * zones * hours + t;
-    let state = advance(t, start, group.y, t + 1u < hours, array<Pack, packs>());
-    write_state(group.y * arrayLength(&profiles) + start, state);
+    let state = advance(t, start, profiles.plans[group.y], t + 1u < hours, array<Pack, packs>());
+    write_state(group.y * arrayLength(&profiles.data) + start, state);
 }
 
 // A PDHG update reads at most one hour in either direction. Loading
@@ -104,7 +109,7 @@ fn tiled(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
     let hour = max(position, halo) - halo;
     let valid = position >= halo && hour < hours;
     let start = group.z * zones * hours + min(hour, hours - 1u);
-    let offset = group.y * arrayLength(&profiles) + start;
+    let offset = group.y * arrayLength(&profiles.data) + start;
     var initial: array<Pack, packs>;
     if (valid) {
         for (var z = 0u; z < zones; z++) {
@@ -118,7 +123,7 @@ fn tiled(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
             initial[i].f[j] = x.flow;
         }
     }
-    let state = advance(t, start, group.y, valid && hour + 1u < hours, initial);
+    let state = advance(t, start, profiles.plans[group.y], valid && hour + 1u < hours, initial);
     if (t >= halo && t < width - halo && valid) {
         write_state(offset, state);
     }
