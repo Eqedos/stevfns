@@ -84,3 +84,70 @@ def test_compiled_unary_and_binary_parameter_expressions():
     assert model.objective([1, 12]) == 11
     assert [row.residual([1, 12]) for row in model.rows] == [-1, -144]
     assert [evaluate(flow.rule, [1, 12]) for flow in model.flows] == [1, 144]
+
+
+def test_recompile_rebinds_shared_parameters_and_preserves_old_snapshots():
+    current = {"low": 2, "high": 5}
+    seen = []
+
+    def measure(t, s):
+        seen.append((t, s))
+        return current[s] + t
+
+    n = st.Network([0, 1], scenarios={"low": 0.25, "high": 0.75})
+    x = st.State("x", shared=True)
+    y = st.State("y")
+    z = st.Parameter(measure)
+    n.add_process(
+        "plant",
+        cost=z * x + y,
+        inputs={"fuel": y + z},
+        outputs={"power": st.Arrow(z * x, 1)},
+        limits=[y - z],
+    )
+    n.add_process("load", inputs={"power": z}, times=[1, 2])
+    first = n.compile()
+    first_calls = seen.copy()
+    assert len(first_calls) == 8
+    values = [1.0] * 6
+    old_rows = [r.residual(values) for r in first.rows]
+    current.update(low=8, high=11)
+    second = n.compile()
+    assert seen == first_calls * 2
+    assert first.columns == second.columns
+    assert len(second.variables) == 6
+    assert second.objective(values) - first.objective(values) == 12
+    assert [r.residual(values) for r in first.rows] == old_rows
+    for previous, row in zip(old_rows, second.rows, strict=True):
+        if row.kind == "limit":
+            assert row.residual(values) == previous - 6
+        elif row.key[1] == "fuel":
+            assert row.residual(values) == previous + 6
+        else:
+            # One delayed dynamic supply and a dynamic withdrawal share this row.
+            assert row.residual(values) == previous == 1
+    for before, after in zip(first.flows, second.flows, strict=True):
+        assert evaluate(after.rule, values) - evaluate(before.rule, values) == 6
+    del current["high"]
+    with pytest.raises(ValueError, match=r"high.*plant"):
+        n.compile()
+    current["high"] = 11
+    assert n.compile() == second
+
+
+def test_static_recompile_after_canvas_edits():
+    n = st.Network()
+    n.add_resource("supply", kind="power")
+    n.add_resource("load", kind="power")
+    n.add_process("plant", outputs={"supply": st.State("x")})
+    before = n.compile()
+    n.add_process("city", inputs={"load": 2})
+    assert len(n.compile().rows) == 2
+    n.merge_resources("supply", "load")
+    merged = n.compile()
+    assert merged.rows[0].residual([3]) == -1
+    n.set_balance("supply", "curtail", times=[0])
+    assert n.compile().rows[0].kind == "curtail"
+    n.set_balance("supply", "conserve")
+    assert n.compile() == merged
+    assert before.rows[0].residual([3]) == -3

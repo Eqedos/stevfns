@@ -12,7 +12,7 @@ from .components import Balance, Port, Ports, Process, Resource, _time
 from .expressions import Scalar, Time, _label, _number
 
 if TYPE_CHECKING:
-    from .model import Model
+    from .model import Model, _Plan
     from .results import Result
     from .solution import Backend
 
@@ -92,6 +92,7 @@ class Network:
         self._resources: dict[str, Resource] = {}
         self._processes: dict[str, Placement] = {}
         self._next_location = 1
+        self._plan: _Plan | None = None
 
     @property
     def snapshots(self) -> tuple[Time, ...]:
@@ -120,6 +121,7 @@ class Network:
         if name in self._resources:
             raise ValueError(f"Resource {name!r} already exists")
         resource = Resource(name, name if kind is None else kind, self._next_location, balance)
+        self._plan = None
         self._resources[name] = resource
         self._next_location += 1
         return resource
@@ -129,6 +131,7 @@ class Network:
     ) -> None:
         """Set the rule for specific resource times, or reset the whole circle."""
         resource = self._resources[name]
+        self._plan = None
         if times is None:
             self._resources[name] = replace(resource, balance=balance, overrides={})
             return
@@ -192,6 +195,7 @@ class Network:
         for port, target in targets.items():
             if target not in self._resources:
                 self.add_resource(target, kind=port)
+        self._plan = None
         self._processes[name] = placement
         return placement
 
@@ -212,6 +216,7 @@ class Network:
                 targets = {k: keep if v == other else v for k, v in box.connections.items()}
                 updates[name] = replace(box, connections=MappingProxyType(targets))
                 _validate_connections(updates[name])
+        self._plan = None
         self._processes.update(updates)
         del self._resources[other]
 

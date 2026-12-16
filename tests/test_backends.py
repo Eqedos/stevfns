@@ -95,3 +95,20 @@ def test_larger_schedule_sparse_backend():
     result = n.optimize(backend=st.SciPyBackend(presolve=True))
     assert result.objective == pytest.approx(2 * sum(t % 7 for t in range(1000)))
     assert len(result.balances) == 1000
+
+
+def test_reoptimize_after_parameter_change(backend):
+    measurements = [1, 4]
+    price = [2, 3]
+    n = st.Network([0, 1])
+    x = st.State("power")
+    n.add_process("plant", outputs={"grid": x}, cost=st.Parameter(lambda t, s: price[t]) * x)
+    n.add_process("demand", inputs={"grid": st.Parameter(lambda t, s: measurements[t])})
+    first = n.optimize(backend=backend)
+    measurements[:] = [5, 2]
+    price[:] = [4, 7]
+    second = n.optimize(backend=backend)
+    assert first.objective == pytest.approx(14)
+    assert second.objective == pytest.approx(34)
+    assert first.balances["dual"].tolist() == pytest.approx([2, 3], abs=1e-6)
+    assert second.balances["dual"].tolist() == pytest.approx([4, 7], abs=1e-6)
