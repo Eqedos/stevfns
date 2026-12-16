@@ -16,6 +16,7 @@
   with the adapter, warm-up policy, timing boundaries and accuracy checks.
   Run `uv run --locked --group gpu python experiments/gpu/check.py` for
   hardware-independent checks. A requested GPU must match the adapter used.
+  Keep `benchmark.py --cpu-only` free of adapter enumeration and device setup.
 
 ## Model conventions
 

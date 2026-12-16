@@ -1,7 +1,14 @@
 """Smoke checks for the optional benchmarks. No graphics adapter required."""
 
+import json
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import benchmark
 import numpy as np
 from adapters import select
 from compare import cuts, fixed_costs
@@ -35,6 +42,44 @@ def check_adapters():
         pass
     else:
         raise AssertionError("Unexpected fallback from requested GPU")
+
+
+def check_reporting():
+    with TemporaryDirectory() as temp:
+        output = Path(temp) / "cpu.json"
+        with np.testing.assert_raises(ValueError):
+            benchmark.save_report(output, {"value": np.nan})
+        assert not output.exists()
+        args = [
+            "benchmark.py",
+            "--cpu-only",
+            "--scenarios",
+            "1",
+            "--hours",
+            "8",
+            "--iterations",
+            "10",
+            "--repeat",
+            "1",
+            "--output",
+            str(output),
+        ]
+        with (
+            patch("sys.argv", args),
+            patch.object(benchmark.wgpu.gpu, "enumerate_adapters_sync") as enumerate_gpu,
+            redirect_stdout(StringIO()),
+        ):
+            benchmark.main()
+            enumerate_gpu.assert_not_called()
+        report = json.loads(output.read_text(encoding="utf-8"))
+        assert report["gpu"] is None
+        case = report["cases"][0]
+        assert "gpu" not in case
+        assert "speedups" not in case
+        assert len(case["cpu"]["samples_s"]) == 1
+        with np.testing.assert_raises(FileExistsError):
+            benchmark.save_report(output, {})
+        assert json.loads(output.read_text(encoding="utf-8")) == report
 
 
 def check_models():
@@ -107,4 +152,5 @@ if __name__ == "__main__":
     check_models()
     check_bounds()
     check_forest()
+    check_reporting()
     print("Adapter selection, storage, bounds and linked dispatch checks passed.")

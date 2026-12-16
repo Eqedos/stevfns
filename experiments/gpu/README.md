@@ -4,8 +4,7 @@ This experiment compares two ways to screen six investment plans for an
 eight-zone energy network. One runs threaded CPU code with Numba. The other
 runs a WGSL compute shader with wgpu. Both use the same FP64 checks and CPU
 network solver to finish the remaining plans, with a HiGHS fallback.
-These scripts are separate from
-the installable STEVFNs library.
+These scripts are separate from the installable STEVFNs library.
 
 ## Run from the repository root
 
@@ -23,7 +22,13 @@ uv run --locked --group gpu python experiments/gpu/check.py
 uv run --locked --group gpu python experiments/gpu/benchmark.py --list-adapters
 ```
 
-Check for a physical RX 9070 XT with Vulkan. A separate integrated GPU
+For a CPU-only run, pass `--cpu-only` to `benchmark.py`. This runs the
+same checked planning workload without enumerating or opening a graphics
+adapter. It overrides GPU environment variables and rejects explicit GPU
+options. The JSON contains CPU results only. Use this mode to isolate
+display or driver issues before attempting GPU benchmarks.
+
+For the GPU comparison, check for a physical RX 9070 XT with Vulkan. A separate integrated GPU
 may also appear. The next command refuses to substitute a different GPU.
 The adapter filter ignores case and spaces. If the driver reports a
 different name, verify the physical card before changing the filter.
