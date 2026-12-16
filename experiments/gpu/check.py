@@ -1,6 +1,7 @@
 """Smoke checks for the optional benchmarks. No graphics adapter required."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -13,6 +14,7 @@ import numpy as np
 from adapters import select
 from compare import cuts, fixed_costs
 from dispatch import SIZES, data
+from end_to_end import host_engine
 from fast_bounds import fast_bounds
 from forest import _certify, finish, topology
 from gpu import supports_fusion
@@ -163,6 +165,29 @@ def check_certificate():
     assert _certify(csr, price, np.ones(2), np.ones(2), np.array([2.0, -1.0]), price) is None
 
 
+def check_split():
+    # Vary the number of zones' time steps and retain ties. Use distinct
+    # prices for each worker and check both exact finishes independently.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for hours in (2, 19):
+            d, p = profiles(3, hours, seed=52)
+            values = linked_costs(d, p, SIZES)
+            raw, links = host_engine(d, p, 100)
+            packed = np.concatenate((raw, links[..., None]), axis=-1).copy(order="C")
+
+            def replay(*_, data=packed):
+                return data[..., :4], data[..., 4]
+
+            for fee in (3.9, (values[3] - values[4]) / hours):
+                exact = values + fee * hours * SIZES
+                for forest in (False, True):
+                    k, value, _ = split_trial(
+                        None, None, d, p, pool, replay, fee=fee, use_forest=forest
+                    )
+                    assert abs(value - exact[k]) < 1e-6
+                    assert abs(value - exact.min()) < 1e-6
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O so assertions are active")
@@ -171,5 +196,6 @@ if __name__ == "__main__":
     check_bounds()
     check_forest()
     check_certificate()
+    check_split()
     check_reporting()
     print("Adapter selection, storage, bounds and linked dispatch checks passed.")

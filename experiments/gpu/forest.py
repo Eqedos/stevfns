@@ -251,6 +251,35 @@ def _checked_solve(graph, matrix, rhs, cost, upper, hint, limit):
     return _certify(matrix, rhs, cost, upper, x, price)
 
 
+@nb.njit(cache=True, nogil=True)
+def dispatch(graph, matrix, template_cost, upper, demand, prices, state, links):
+    """Pack one scenario and solve it without holding the interpreter lock."""
+    zones, hours = demand.shape
+    n = zones * hours
+    if (
+        prices.shape != demand.shape
+        or links.shape != demand.shape
+        or state.shape != (zones, hours, 4)
+        or len(template_cost) != 4 * n - zones
+        or upper.shape != template_cost.shape
+        or len(matrix[0]) != n + 1
+    ):
+        raise ValueError("Inconsistent dispatch inputs")
+    cost = template_cost.copy()
+    hint = np.empty(len(cost), np.float32)
+    for z in range(zones):
+        for t in range(hours):
+            i = z * hours + t
+            cost[i] = prices[z, t] / zones
+            # A terminal inventory is never a decision variable.
+            hint[i] = state[z, t, 0]
+            hint[n + i] = state[z, t, 1]
+            if t + 1 < hours:
+                hint[2 * n + i - z] = state[z, t, 2]
+            hint[3 * n - zones + i] = links[z, t]
+    return _checked_solve(graph, matrix, demand.ravel(), cost, upper, hint, 2 * n)
+
+
 def finish(problem, graph, hint, limit=None):
     """Accept only a feasible point with a matching full LP lower bound."""
     rhs = problem["b_eq"]
