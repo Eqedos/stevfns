@@ -228,6 +228,12 @@ class Network:
         solution = backend.solve(model)
         return Result(model, solution, verify(model, solution, tolerance))
 
+    def to_dot(self, *, expanded: bool = False) -> str:
+        """Export the canvas or time-expanded graph as Graphviz DOT text."""
+        from .diagram import to_dot
+
+        return to_dot(self, expanded)
+
     def compile(self) -> Model:
         """Build the scenario-weighted optimization model without solving."""
         from .model import compile_model
