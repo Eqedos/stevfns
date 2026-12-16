@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import benchmark
+import lp_baseline
 import numpy as np
 from adapters import select
 from compare import cuts, fixed_costs
@@ -82,6 +83,15 @@ def check_reporting():
         assert "gpu" not in case
         assert "speedups" not in case
         assert len(case["cpu"]["samples_s"]) == 1
+        with redirect_stdout(StringIO()):
+            baseline = lp_baseline.measure(report, "simplex", 1)
+        assert len(baseline[0]["samples_s"]) == 1
+        assert baseline[0]["choice"] == case["reference"]["choice"]
+        with (
+            patch.object(lp_baseline, "version", return_value="conflict"),
+            np.testing.assert_raises(RuntimeError),
+        ):
+            lp_baseline.distribution()
         with np.testing.assert_raises(FileExistsError):
             benchmark.save_report(output, {})
         assert json.loads(output.read_text(encoding="utf-8")) == report
@@ -110,6 +120,11 @@ def check_models():
     result = model.optimize(backend=st.SciPyBackend(mip_rel_gap=1e-9))
     assert abs(result.objective - value) < 1e-6
     assert result.max_violation < 1e-6
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        choice, cost, history = lp_baseline.plan(d, p, pool)
+    assert choice == k
+    assert abs(value - cost) < 1e-6
+    assert len(set(history)) == len(history)
     with np.testing.assert_raises(ValueError):
         linked_matrices(d[:-1], p[:-1])
 
