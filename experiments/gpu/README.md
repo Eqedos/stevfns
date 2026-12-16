@@ -32,6 +32,13 @@ uv run --locked --group gpu python experiments/gpu/benchmark.py --device "9070 X
 uv run --locked --group gpu python experiments/gpu/report.py benchmark-results/9070xt.json
 ```
 
+For up to 256 hours the benchmark runs all PDHG iterations in one GPU
+dispatch. Pass `--kernel step` to reproduce the original dispatch per
+iteration, which remains the default for longer horizons. The JSON records
+the selected kernel. The laptop reference files use the step kernel.
+`stress.py` compares the two kernels before checking the fused path
+against exhaustive dispatch.
+
 An existing output file is preserved. Choose a fresh name for a rerun.
 If Vulkan is unavailable on Windows but the card appears under D3D12, try
 `--backend D3D12` and label the API difference. Other GPU scripts accept

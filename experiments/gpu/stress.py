@@ -6,14 +6,31 @@ import numba as nb
 import numpy as np
 from dispatch import SIZES
 from end_to_end import host_engine
-from gpu import setup
+from gpu import setup, steps
 from linked import ZONES, linked_costs, profiles
 from split import split_trial
 
 
+def check_fusion():
+    """Compare every lane before the LP finish could hide a shader error."""
+    for hours, count in ((2, 1), (17, 31), (168, 1000), (256, 100)):
+        d, p = profiles(2, hours)
+        device, pipeline = setup(hours, ZONES)
+        expected = steps(device, pipeline, d, p, (count,), linked=True)
+        device, pipeline = setup(hours, ZONES, fused_iterations=count)
+        actual = steps(device, pipeline, d, p, (count,), linked=True)
+        for observed, reference in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(
+                observed, reference, atol=1e-4, rtol=1e-5, equal_nan=False
+            )
+
+
 def run():
+    if not __debug__:
+        raise SystemExit("Run without -O so assertions are active")
+    check_fusion()
     nb.set_num_threads(min(nb.get_num_threads(), 8))
-    device, pipeline = setup(168, ZONES)
+    device, pipeline = setup(168, ZONES, fused_iterations=1000)
     summary = {"CPU": [], "GPU": []}
     with ThreadPoolExecutor(max_workers=4) as pool:
         for seed in range(24, 36):
