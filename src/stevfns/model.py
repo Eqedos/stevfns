@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal, TypeAlias, assert_never
 
-from .expressions import Call, Constant, Expr, Operation, Parameter, State, Time, _number
+from .expressions import Call, Constant, Expr, Parameter, State, Time, _number
 from .network import Edge, Network
 
 Key: TypeAlias = tuple[str, str, Time]  # scenario, process or resource, time
@@ -78,33 +78,31 @@ class Model:
         )
 
 
-def _apply(op: Operation, args: tuple[float, ...]) -> float:
-    match op:
-        case "add":
-            return args[0] + args[1]
-        case "mul":
-            return args[0] * args[1]
-        case "square":
-            return args[0] ** 2
-        case "abs":
-            return abs(args[0])
-        case "sqrt":
-            return math.sqrt(args[0])
-        case "max":
-            return max(args)
-        case _:
-            assert_never(op)
-
-
 def evaluate(rule: Expr, values: Sequence[float]) -> float:
-    """Evaluate a compiled rule without importing a solver."""
+    """Evaluate a compiled rule without materializing intermediate argument tuples."""
     if isinstance(rule, Constant):
         return rule.value
     if isinstance(rule, Ref):
         return values[rule.index]
-    if isinstance(rule, Call):
-        return _apply(rule.op, tuple(evaluate(arg, values) for arg in rule.args))
-    raise TypeError("Expected a compiled expression")
+    if not isinstance(rule, Call):
+        raise TypeError("Expected a compiled expression")
+    args = rule.args
+    left = evaluate(args[0], values)
+    match rule.op:
+        case "add":
+            return left + evaluate(args[1], values)
+        case "mul":
+            return left * evaluate(args[1], values)
+        case "square":
+            return left**2
+        case "abs":
+            return abs(left)
+        case "sqrt":
+            return math.sqrt(left)
+        case "max":
+            return max(left, evaluate(args[1], values))
+        case _:
+            assert_never(rule.op)
 
 
 def _bind(
@@ -121,13 +119,19 @@ def _bind(
                 raise ValueError(f"Invalid parameter at {key}: {exc}") from exc
         return cache[rule]
     if isinstance(rule, Call):
-        args = tuple(_bind(arg, key, columns, cache) for arg in rule.args)
-        call = Call(rule.op, args)
-        if all(isinstance(arg, Constant) for arg in args):
-            return Constant(_number(evaluate(call, ())))
-        if rule.op == "mul" and args[0] == args[1]:
-            return Call("square", (args[0],))
-        return call
+        left = _bind(rule.args[0], key, columns, cache)
+        if len(rule.args) == 1:
+            call = Call(rule.op, (left,))
+            if not isinstance(left, Constant):
+                return call
+        else:
+            right = _bind(rule.args[1], key, columns, cache)
+            call = Call(rule.op, (left, right))
+            if not isinstance(left, Constant) or not isinstance(right, Constant):
+                if rule.op == "mul" and left == right:
+                    return Call("square", (left,))
+                return call
+        return Constant(_number(evaluate(call, ())))
     if isinstance(rule, Constant):
         return rule
     raise TypeError(f"Unsupported expression {rule!r}")
@@ -144,6 +148,7 @@ def compile_model(network: Network) -> Model:
     rows: list[Row] = []
     flows: list[Flow] = []
     shared: dict[tuple[str, Time, str], int] = {}
+    negative = Constant(-1.0)
     for scenario in network.scenarios:
         data: dict[tuple[str, Time], dict[Parameter, Constant]] = {}
         for node, process in graph.process_nodes.items():
@@ -172,7 +177,7 @@ def compile_model(network: Network) -> Model:
                 edge.port.arrow.flow, (scenario, *edge.process), columns, data[edge.process]
             )
             flows.append(Flow(scenario, edge, rule))
-            signed = rule if edge.port.direction == "input" else -rule
+            signed = rule if edge.port.direction == "input" else Call("mul", (rule, negative))
             terms.setdefault((scenario, *edge.resource), []).append(signed)
         for resource, circle in graph.resource_nodes.items():
             key = (scenario, *resource)

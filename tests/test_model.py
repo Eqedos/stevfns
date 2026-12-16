@@ -69,3 +69,18 @@ def test_evaluate_nonlinear_rules():
     assert model.objective([9]) == 84
     with pytest.raises(TypeError, match="compiled"):
         evaluate(x, [4])
+
+
+def test_compiled_unary_and_binary_parameter_expressions():
+    n = st.Network([0, 1])
+    price = st.Parameter(lambda t, s: 4 + t)
+    x = st.State("x")
+    n.add_process(
+        "plant",
+        outputs={"power": x * x},
+        cost=st.maximum(st.sqrt(price**2), abs(x - price)),
+    )
+    model = n.compile()
+    assert model.objective([1, 12]) == 11
+    assert [row.residual([1, 12]) for row in model.rows] == [-1, -144]
+    assert [evaluate(flow.rule, [1, 12]) for flow in model.flows] == [1, 144]
