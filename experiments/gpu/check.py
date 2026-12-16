@@ -32,6 +32,7 @@ from gpu import (
 from layout import boxes, layout
 from linked import ZONES, bounds, linked_costs, linked_matrices, profiles
 from ring import RingModel, plan_ring, solve_ring
+from scipy.optimize import linprog
 from screen import screen
 from split import split_trial
 from storage import inventory_dp
@@ -268,6 +269,22 @@ def check_forest():
         assert value is not None
         assert abs(value - exact[k]) < 1e-6
     assert finish(problem, graph, hint, limit=0) is None
+    # Zero-capacity arcs and generators never enter the ratio test. A
+    # blocked line must remain at zero even with a very strong flow hint.
+    blocked = linked_matrices(d, p)
+    blocked["bounds"][: d.size, 1] = 3
+    blocked["bounds"][-d.size :, 1] = 0.0
+    blocked["bounds"][2 * d.size :: 3, 1] = 0.0
+
+    reference = linprog(**blocked)
+    assert reference.success
+    line_hint = np.full_like(hint, 0.75)
+    solution = np.empty_like(blocked["c"])
+    value = finish(blocked, topology(blocked["A_eq"]), line_hint, out=solution)
+    assert value is not None
+    assert abs(value - reference.fun) < 1e-6
+    check(blocked, solution)
+    np.testing.assert_array_equal(solution[-d.size :], 0.0)
 
     # A completely uninformative screen retains every plan. The last
     # plan exhausts the pivot budget and needs the verified LP fallback.
