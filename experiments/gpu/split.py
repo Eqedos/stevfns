@@ -10,8 +10,9 @@ from compare import cuts
 from dispatch import FEE, SIZES
 from end_to_end import host_engine
 from fast_bounds import fast_bounds
-from forest import dispatch, finish, topology
+from forest import dispatch, finish
 from gpu import setup, steps
+from layout import boxes, layout
 from linked import ZONES, linked_matrices, profiles
 from polish import polish
 from windows import proposals
@@ -97,32 +98,29 @@ def split_trial(
         if presolve and fee == 0:
             keep = SIZES[-1:]
     mid = perf_counter()
-    template = linked_matrices(d[:zones], p[:zones], zones)
-    matrix = template["A_eq"]
-    graph = topology(matrix) if use_forest else None
-    csr = matrix.indptr, matrix.indices, matrix.data
-    capacities = {}
+    template = layout(zones, d.shape[1])
+    graph = template.graph if use_forest else None
+    csr = template.csr
+    capacities = {k: boxes(zones, d.shape[1], k) for k in keep}
     solutions = {}
     if dispatch_out is not None:
         solutions = {
             k: dispatch_out if len(keep) == 1 else np.empty_like(dispatch_out) for k in keep
         }
-    for k in keep:
-        capacities[k] = template["bounds"].copy()
-        capacities[k][:columns, 1] = k
 
     windows = {}
     if graph is not None and pool is not None and workers > scenarios:
         windows = proposals(pool, workers, d, p, states, links, keep, zones)
 
     def scenario_lp(k, region):
-        # Shallow copy shares the read-only CSR topology.
-        problem = template.copy()
-        problem["b_eq"] = d[region].ravel()
-        problem["c"] = template["c"].copy()
-        problem["c"][:columns] = p[region].ravel() / zones
-        problem["bounds"] = capacities[k]
-        return problem
+        cost = template.cost.copy()
+        cost[:columns] = p[region].ravel() / zones
+        return {
+            "b_eq": d[region].ravel(),
+            "c": cost,
+            "A_eq": template.matrix,
+            "bounds": capacities[k],
+        }
 
     def solve_job(job):
         k, s = job
@@ -135,12 +133,12 @@ def split_trial(
                 value = finish(scenario_lp(k, region), graph, x, price=price, out=out)
                 if value is not None:
                     return value
-            # Raw PDHG flows propose a basis only. The solver rebuilds
+            # Proposed flows suggest a basis only. The solver rebuilds
             # feasible flows in FP64 and checks the entire original LP.
             value = dispatch(
                 graph,
                 csr,
-                template["c"],
+                template.cost,
                 capacities[k][:, 1],
                 d[region],
                 p[region],

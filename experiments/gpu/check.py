@@ -29,6 +29,7 @@ from gpu import (
     tile_schedule,
     tile_width,
 )
+from layout import boxes, layout
 from linked import ZONES, bounds, linked_costs, linked_matrices, profiles
 from ring import RingModel, plan_ring, solve_ring
 from screen import screen
@@ -304,6 +305,31 @@ def check_certificate():
     assert _certify(csr, price, np.ones(2), np.ones(2), np.array([2.0, -1.0]), price) is None
 
 
+def check_layout():
+    template = layout(10, 24)
+    assert layout(10, 24) is template
+    assert layout(5, 48).graph is not template.graph
+    for a in (
+        *template.csr,
+        *template.graph[2],
+        template.cost,
+        template.bounds,
+        boxes(10, 24, 4),
+    ):
+        assert not a.flags.writeable
+    assert np.all(boxes(10, 24, 4)[:240, 1] == 4)
+    assert np.all(boxes(10, 24, 3)[:240, 1] == 3)
+    # Same dimensions and different data. No cost or RHS from an earlier
+    # solve may enter the new model, even with the same capacity.
+    for seed in (37, 90):
+        d, p = profiles(2, 24, seed, zones=10)
+        plan = plan_ring(d, p, zones=10, adaptive=True)
+        exact = linked_costs(d, p, SIZES, 10) + 3.9 * 24 * SIZES
+        assert abs(plan.objective - exact.min()) < 1e-6
+        assert layout(10, 24) is template
+        assert not template.cost[:240].any()
+
+
 def check_windows():
     # Unequal final windows. Flat load makes the exact solution transparent.
     hours = 1025
@@ -524,6 +550,7 @@ if __name__ == "__main__":
     check_bounds()
     check_forest()
     check_certificate()
+    check_layout()
     check_windows()
     check_split()
     check_hourly()
