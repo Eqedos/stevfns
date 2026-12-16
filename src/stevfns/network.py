@@ -6,10 +6,13 @@ import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
 
 from .components import Balance, Port, Ports, Process, Resource, _time
 from .expressions import Scalar, Time, _label, _number
+
+if TYPE_CHECKING:
+    from .model import Model
 
 Node: TypeAlias = tuple[str, Time]
 
@@ -187,6 +190,12 @@ class Network:
                 _validate_connections(updates[name])
         self._processes.update(updates)
         del self._resources[other]
+
+    def compile(self) -> Model:
+        """Build the scenario-weighted optimization model without solving."""
+        from .model import compile_model
+
+        return compile_model(self)
 
     def expand(self) -> Graph:
         """Create one resource node per distinct (circle, resource time)."""
