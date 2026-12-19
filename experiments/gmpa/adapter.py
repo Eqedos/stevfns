@@ -13,11 +13,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import cvxpy as cp
 import numpy as np
 import pandas as pd
+from samples import BASE_TIMESTEPS, CASES, read_structure
 
 import stevfns as st
 
@@ -229,10 +231,8 @@ class Case:
         return worst, gap
 
 
-def load_case(repository: Path, case: str, scenario: str) -> Case:
-    """Use a trusted checkout's own CSV loaders and technology definitions."""
-    if case not in ("sample_collab", "sample_autarky"):
-        raise ValueError("Expected one of the two GMPA samples")
+def source_network(repository: Path) -> ModuleType:
+    """Import one trusted checkout's network implementation in this process."""
     root = repository.resolve()
     sys.path.insert(0, str(root))
     try:
@@ -241,6 +241,17 @@ def load_case(repository: Path, case: str, scenario: str) -> Case:
         sys.path.pop(0)
     if Path(source.__file__).resolve().parent != root / "src/network":
         raise RuntimeError("Run separate GMPA checkouts in separate processes")
+    return source
+
+
+def load_case(
+    repository: Path, case: str, scenario: str, *, timesteps: int = BASE_TIMESTEPS
+) -> Case:
+    """Use a trusted checkout's own CSV loaders and technology definitions."""
+    if case not in CASES:
+        raise ValueError(f"Unknown GMPA sample {case}")
+    root = repository.resolve()
+    source = source_network(root)
 
     class Node:
         def __init__(self):
@@ -271,7 +282,7 @@ def load_case(repository: Path, case: str, scenario: str) -> Case:
         return folder / name
 
     params = parameters(scenario)
-    df = pd.read_csv(folder / "Network_Structure.csv")
+    df = read_structure(folder, timesteps)
     registry = Registry()
     registry.nodes = {}
     registry.system_structure_df = df.iloc[:, :4]

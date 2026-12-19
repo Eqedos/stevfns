@@ -20,8 +20,10 @@
   HiGHS install the same Python module and must not share an environment.
 - Keep external GMPA data in a separate checkout. Run
   `uv run --locked python experiments/gmpa/check.py` without external data.
-  For real cases compare the same source revision, replay the solution
-  against its original assets and distinguish fresh solves from updates.
+  For real cases match the source revision, case, scenario and sampling
+  horizon. Scale the 25-year samples in 600-step blocks in memory, preserving
+  trade periods and delays. Replay the solution against its original assets
+  and distinguish fresh solves from updates.
 
 ## Model conventions
 

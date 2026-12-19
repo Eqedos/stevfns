@@ -1,10 +1,20 @@
 """Exercise sample translation with small, independent model fixtures."""
 
+import argparse
+import json
 import math
+from importlib.metadata import PackageNotFoundError
+from importlib.util import find_spec
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import cvxpy as cp
 import numpy as np
+import pandas as pd
 from adapter import Asset, Case, Endpoint, Expressions
+from benchmark import TimedHighs, highs_packages, measure, reference_targets
+from samples import CASES, read_structure
 
 import stevfns as st
 
@@ -40,10 +50,108 @@ def fixture() -> Case:
     return Case([supply, other, demand], balances, select)
 
 
+def check_sampling(folder: Path) -> None:
+    assert {"sample_collab", "sample_collab_2", "sample_collab_4", "sample_autarky"} == set(
+        CASES
+    )
+    csv = folder / "Network_Structure.csv"
+    original = (
+        "Asset_Class,Start_Time,End_Time,Period,Transport_Time\n"
+        "EL_Demand,0,600,1,0\n"
+        "H2_Transport,0,600,96,108\n"
+    )
+    csv.write_text(original)
+    expected = pd.read_csv(csv)
+    for steps in (600, 1200, 2400):
+        actual = read_structure(folder, steps)
+        pd.testing.assert_frame_equal(actual, expected.assign(End_Time=steps))
+        assert csv.read_text() == original
+    for steps in (0, -600, 599, 601, 900):
+        with np.testing.assert_raises(ValueError):
+            read_structure(folder, steps)
+    for change in ("0,1200", "1,600"):
+        csv.write_text(original.replace("0,600", change, 1))
+        with np.testing.assert_raises(ValueError):
+            read_structure(folder, 2400)
+
+    path = folder / "reference.json"
+    args = argparse.Namespace(
+        case="sample_collab_4", reference=path, timesteps=600, scenarios=["2C"]
+    )
+    ref = {
+        "case": args.case,
+        "commit": "source",
+        "scenarios": [{"scenario": "2C", "status": "optimal", "objective_BUSD": 42.0}],
+    }
+    path.write_text(json.dumps(ref))
+    assert reference_targets(args, "source") == {"2C": 42.0}
+    args.timesteps = 2400
+    with np.testing.assert_raises(ValueError):
+        reference_targets(args, "source")
+    path.write_text(json.dumps({**ref, "timesteps": 2400}))
+    assert reference_targets(args, "source") == {"2C": 42.0}
+    with np.testing.assert_raises(ValueError):
+        reference_targets(args, "different")
+    args.case = "sample_collab_2"
+    with np.testing.assert_raises(ValueError):
+        reference_targets(args, "source")
+
+
+def check_series() -> None:
+    def load(repository, case, scenario, *, timesteps):
+        assert timesteps == 1200
+        sample = fixture()
+        sample.select(scenario)
+        return sample
+
+    for fresh in (True, False):
+        args = argparse.Namespace(
+            case="sample_autarky",
+            repository=Path(),
+            timesteps=1200,
+            scenarios=["7", "4"],
+            backend="highs" if find_spec("highspy") else "scipy",
+            presolve="off",
+            solver="choose",
+            fresh=fresh,
+        )
+        with patch("benchmark.load_case", side_effect=load) as loader:
+            rows = measure(args, {"7": 36.0, "4": 54.0})
+        assert loader.call_count == 1 + int(fresh)
+        assert [row["fresh"] for row in rows] == [True, fresh]
+        if args.backend == "highs":
+            assert all(0 <= row["highs_s"] <= row["optimize_s"] for row in rows)
+
+
+def check_distributions() -> None:
+    installed = {"tz-highspy": "1", "tz-highspy-extras": "1"}
+
+    def lookup(name: str) -> str:
+        if name not in installed:
+            raise PackageNotFoundError(name)
+        return installed[name]
+
+    with patch("benchmark.version", side_effect=lookup):
+        assert highs_packages() == installed
+        installed["highspy"] = "1"
+        with np.testing.assert_raises(RuntimeError):
+            highs_packages()
+        del installed["tz-highspy"]
+        with np.testing.assert_raises(RuntimeError):
+            highs_packages()
+
+
 def run() -> None:
     if not __debug__:
         raise RuntimeError("Run with assertions enabled")
-    for backend in (st.SciPyBackend(), st.CVXPYBackend()):
+    with TemporaryDirectory() as folder:
+        check_sampling(Path(folder))
+    check_distributions()
+    check_series()
+    backends = [st.SciPyBackend(), st.CVXPYBackend()]
+    if find_spec("highspy"):
+        backends.append(TimedHighs())
+    for backend in backends:
         case = fixture()
         network, decisions = case.network()
         first = network.optimize(backend=backend)
@@ -69,7 +177,7 @@ def run() -> None:
         Expressions("x", {}).convert(cp.Variable(2, integer=True))
     with np.testing.assert_raises(ValueError):
         Expressions("x", {}).convert(cp.Parameter(1))
-    print("GMPA translation, directions, peak limits and budget updates passed.")
+    print("GMPA sampling, references, translation, peak limits and budget updates passed.")
 
 
 if __name__ == "__main__":

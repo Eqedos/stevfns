@@ -7,28 +7,82 @@ import gc
 import json
 import platform
 import subprocess
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from statistics import median
 from time import perf_counter
 
-from adapter import load_case
+from adapter import load_case, source_network
+from samples import BASE_TIMESTEPS, CASES
 
 import stevfns as st
 
 
-def revision(path):
+def revision(path: Path) -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
 
 
-def measure(args, targets):
-    backend = st.HighsBackend() if args.backend == "highs" else st.SciPyBackend()
+class TimedHighs(st.HighsBackend):
+    """Measure HiGHS time separately from compilation and result checks."""
+
+    def solve(self, model: st.Model) -> st.Solution:
+        # The native clock is cumulative when an update keeps the same LP.
+        prior = self._session
+        elapsed = prior.h.getRunTime() if prior is not None else 0.0
+        solution = super().solve(model)
+        session = self._session
+        self.highs_s = session.h.getRunTime() if session is not None else 0.0
+        if session is prior:
+            self.highs_s -= elapsed
+        return solution
+
+
+def highs_packages() -> dict[str, str]:
+    """Identify the distribution that supplies the native highspy module."""
+    packages = {}
+    for name in ("highspy", "tz-highspy", "highspy-extras", "tz-highspy-extras"):
+        try:
+            packages[name] = version(name)
+        except PackageNotFoundError:
+            continue
+    providers = packages.keys() & {"highspy", "tz-highspy"}
+    if len(providers) != 1 or any(
+        name.removesuffix("-extras") not in providers for name in packages
+    ):
+        raise RuntimeError("Use an isolated environment with one HiGHS distribution")
+    return packages
+
+
+def reference_targets(args: argparse.Namespace, source: str) -> dict[str, float]:
+    if not args.reference:
+        return {}
+    ref = json.loads(args.reference.read_text(encoding="utf-8"))
+    if ref["commit"] != source or ref["case"] != args.case:
+        raise ValueError("Reference revision or case does not match")
+    # Earlier reports used only the 600-step sample.
+    if ref.get("timesteps", BASE_TIMESTEPS) != args.timesteps:
+        raise ValueError("Reference timesteps do not match")
+    targets = {
+        s["scenario"]: s["objective_BUSD"] for s in ref["scenarios"] if s["status"] == "optimal"
+    }
+    if set(args.scenarios) - targets.keys():
+        raise ValueError("Reference must have an optimum for each requested scenario")
+    return targets
+
+
+def measure(args: argparse.Namespace, targets: dict[str, float]) -> list[dict[str, object]]:
     records = []
     case = network = decisions = None
     for scenario in args.scenarios:
+        fresh = case is None or args.fresh
         start = perf_counter()
-        if case is None or args.fresh:
-            case = load_case(args.repository, args.case, scenario)
+        if fresh:
+            backend = (
+                TimedHighs(presolve=args.presolve, solver=args.solver)
+                if args.backend == "highs"
+                else st.SciPyBackend()
+            )
+            case = load_case(args.repository, args.case, scenario, timesteps=args.timesteps)
             read = perf_counter()
             network, decisions = case.network()
         else:
@@ -45,6 +99,7 @@ def measure(args, targets):
         model = result.model
         data = {
             "scenario": scenario,
+            "fresh": fresh,
             "objective": objective,
             "solver": result.solution.solver,
             "reference": targets.get(scenario),
@@ -59,6 +114,7 @@ def measure(args, targets):
             "input_s": read - start,
             "translate_s": placed - read,
             "optimize_s": end - placed,
+            "highs_s": backend.highs_s if isinstance(backend, TimedHighs) else None,
             "total_s": end - start,
             "audit_s": audited - end,
         }
@@ -72,12 +128,17 @@ def measure(args, targets):
     return records
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repository", type=Path, help="Trusted checkout of stevfns-gmpa")
-    parser.add_argument("case", choices=("sample_autarky", "sample_collab"))
+    parser.add_argument("case", choices=CASES)
     parser.add_argument("scenarios", nargs="+")
+    parser.add_argument("--timesteps", type=int, default=BASE_TIMESTEPS)
     parser.add_argument("--backend", choices=("scipy", "highs"), default="scipy")
+    parser.add_argument("--presolve", choices=("choose", "off", "on"), default="choose")
+    parser.add_argument(
+        "--solver", choices=("choose", "simplex", "ipm", "hipo"), default="choose"
+    )
     parser.add_argument("--fresh", action="store_true", help="Rebuild for every scenario")
     parser.add_argument("--repeat", type=int, default=3, help="Independent series from scratch")
     parser.add_argument("--reference", type=Path, help="JSON from reference.py")
@@ -85,29 +146,30 @@ def main():
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("Expected at least one run")
+    if args.backend != "highs" and (args.presolve != "choose" or args.solver != "choose"):
+        parser.error("--presolve and --solver require --backend highs")
     if args.output.exists():
         parser.error("Use a new report file")
     source = revision(args.repository)
-    targets = {}
-    if args.reference:
-        ref = json.loads(args.reference.read_text(encoding="utf-8"))
-        if ref["commit"] != source or ref["case"] != args.case:
-            parser.error("Reference revision or case does not match")
-        targets = {
-            s["scenario"]: s["objective_BUSD"]
-            for s in ref["scenarios"]
-            if s["status"] == "optimal"
-        }
-        if set(args.scenarios) - targets.keys():
-            parser.error("Reference must have an optimum for each requested scenario")
+    try:
+        targets = reference_targets(args, source)
+    except ValueError as exc:
+        parser.error(str(exc))
 
+    source_network(args.repository)  # Exclude imports on both sides of the comparison.
+    packages = {key: version(key) for key in ("scipy", "numpy", "pandas", "cvxpy")}
+    if args.backend == "highs":
+        packages.update(highs_packages())
     report = {
         "revision": revision(Path(__file__).parent),
         "source_revision": source,
         "python": platform.python_version(),
-        "packages": {key: version(key) for key in ("scipy", "numpy", "pandas", "cvxpy")},
+        "packages": packages,
         "case": args.case,
+        "timesteps": args.timesteps,
         "backend": args.backend,
+        "presolve": args.presolve if args.backend == "highs" else None,
+        "highs_solver": args.solver if args.backend == "highs" else None,
         "fresh": args.fresh,
         "runs": [],
     }

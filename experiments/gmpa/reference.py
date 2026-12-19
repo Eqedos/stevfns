@@ -6,22 +6,26 @@ This script can run in the separate GMPA checkout's locked environment.
 import argparse
 import json
 import math
+import platform
 import subprocess
 import sys
 from contextlib import redirect_stdout
 from importlib import import_module
+from importlib.metadata import version
 from io import StringIO
 from pathlib import Path
 from time import perf_counter
 
 import cvxpy as cp
 import pandas as pd
+from samples import BASE_TIMESTEPS, CASES, read_structure
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=("sample_autarky", "sample_collab"))
+    parser.add_argument("case", choices=CASES)
     parser.add_argument("scenarios", nargs="+")
+    parser.add_argument("--timesteps", type=int, default=BASE_TIMESTEPS)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists():
@@ -35,14 +39,24 @@ def main():
     report = {
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "case": args.case,
+        "timesteps": args.timesteps,
+        "python": platform.python_version(),
+        "packages": {
+            key: version(key) for key in ("scipy", "numpy", "pandas", "cvxpy", "highspy")
+        },
         "scenarios": [],
     }
-    structure = pd.read_csv(path / "Network_Structure.csv")
+    series_start = perf_counter()
+    structure = read_structure(path, args.timesteps)
     start = perf_counter()
+    report["structure_s"] = start - series_start
     network = source.Network_STEVFNs()
     network.build(structure)
     report["build_s"] = perf_counter() - start
-    for scenario in args.scenarios:
+    setup_s = report["structure_s"] + report["build_s"]
+    print(f"Built {len(structure)} assets in {report['build_s']:.3f}s", flush=True)
+    for index, scenario in enumerate(args.scenarios):
+        read_start = perf_counter()
         params = path / scenario
         if args.case == "sample_autarky" and scenario in ("1.5C", "3C") and not params.exists():
             params = path / "2C"
@@ -66,13 +80,16 @@ def main():
             raise RuntimeError(f"{scenario} did not solve to optimality")
         record = {
             "scenario": scenario,
+            "fresh": index == 0,
             "parameter_folder": params.name,
             "objective_BUSD": float(problem.value),
             "status": problem.status,
+            "input_s": start - read_start,
             "update_s": updated - start,
             "solve_call_s": end - updated,
             "compilation_s": problem.compilation_time,
             "highs_s": problem.solver_stats.solve_time,
+            "total_s": end - read_start + (setup_s if index == 0 else 0.0),
         }
         print(record, flush=True)
         report["scenarios"].append(record)
