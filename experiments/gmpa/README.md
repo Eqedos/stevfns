@@ -5,7 +5,67 @@ This CPU experiment reads a **trusted local checkout** of
 It executes that checkout's asset definitions and CSV readers. The checkout,
 its data and any output files stay outside the installable package.
 
-## Compare the same case
+## Run the 25-year samples
+
+The [parameter test revision](https://github.com/MOYA-Analytics/stevfns-gmpa/tree/d0696fcae99acaaf1da9517446a1e0a361718c3b)
+includes the Singapore wind correction. Run both commands against the same
+clean checkout. The example uses four days per year and the original model's
+HiGHS setting (`presolve=off`). Use a new output path for each run.
+
+```sh
+root="$PWD"
+source_dir="$root/../stevfns-gmpa-samples"
+report="$root/benchmark-results/gmpa"
+git clone --branch dev/params-test https://github.com/MOYA-Analytics/stevfns-gmpa.git "$source_dir"
+(
+  cd "$source_dir"
+  git switch --detach d0696fcae99acaaf1da9517446a1e0a361718c3b
+  uv sync --locked
+  uv run --locked python "$root/experiments/gmpa/reference.py" sample_collab_4 2C --timesteps 2400 --output "$report/four-2400-source.json"
+)
+uv run --locked --extra highs python experiments/gmpa/benchmark.py "$source_dir" sample_collab_4 2C --timesteps 2400 --backend highs --presolve off --reference "$report/four-2400-source.json" --output "$report/four-2400-local.json"
+```
+
+| Case | Countries | Assets | Shipped scenarios |
+| --- | --- | ---: | --- |
+| `sample_autarky` | Indonesia | 43 | `2C`, `2.5C` |
+| `sample_collab_2` | Indonesia, Malaysia | 40 | `2C` |
+| `sample_collab_4` | Singapore, Indonesia, Thailand, Vietnam | 187 | `2C` |
+
+Each 600 steps adds a complete 24-hour day in each of 25 years. The default
+is 600. Both scripts replace only the common `End_Time` in memory. The asset
+definitions still select profiles and set the shipping schedules. Compare
+objectives only within a case, scenario, revision and sample size.
+
+Two details affect interpretation at this revision.
+
+- The electricity demand loader samples each file according to its own
+  length. Singapore and Indonesia have 25 years each. Thailand and Vietnam
+  each have one year, so at 2,400 steps each supplies 100 days from that year.
+- The two-country sample still requests `MYS_2050_GW.csv`. Commit `0fc8d89`
+  renamed this file to `MY_el_demand.csv` without changing its contents.
+  The scripts reject the missing input. For a separate comparison, use a
+  disposable checkout of the same revision for both runs, verify the rename
+  and create a local alias there. Label the timings with that change.
+
+```sh
+(
+  cd "$source_dir" || exit 1
+  profiles=src/assets/EL_Demand/profiles
+  git show "0fc8d89^:$profiles/MYS_2050_GW.csv" | cmp - "$profiles/MY_el_demand.csv" &&
+    ln -s MY_el_demand.csv "$profiles/MYS_2050_GW.csv"
+)
+```
+
+Omit `--presolve off` for the native backend's default. To use exactly the
+same solver build and Python packages as the original model, run the local
+benchmark with the GMPA interpreter and point it at this checkout's source.
+
+```sh
+PYTHONPATH="$root/src" "$source_dir/.venv/bin/python" experiments/gmpa/benchmark.py "$source_dir" sample_collab_4 2C --timesteps 2400 --backend highs --presolve off --reference "$report/four-2400-source.json" --output "$report/four-2400-matched.json"
+```
+
+## Reproduce earlier cases
 
 Run the following in Bash from this repository. Use a new report name for
 each run. The original case uses the upstream checkout's locked packages.
@@ -59,7 +119,8 @@ location, conversion losses, stock continuity, equality balances and
 curtailment overrides. It combines parallel ports at the same endpoint.
 For a curtailing resource supplied with capacity minus peak dispatch,
 a local peak state bounds each dispatch from above. Other uses of maxima
-are rejected. The experiment supports these two samples only.
+are rejected. The experiment targets the listed samples and the earlier
+`sample_collab` name.
 
 Each series starts from scratch and includes all samples, including the
 first. Further scenarios reuse the network only when their three parameter
@@ -69,9 +130,18 @@ timer covers compilation, solving, independent feasibility checks and
 objective evaluation. Total time excludes imports, CSV export and the
 additional audit. Use `--fresh` to rebuild for each scenario. The JSON
 records all per-scenario times and the median total across series.
+For the original model, `total_s` includes the structure and network build
+only on the first scenario. `solve_call_s` includes CVXPY compilation.
+`highs_s` on both paths is the native HiGHS run time for that solve alone.
+Use a separate process per scenario and `--repeat 1` for fresh process
+timings. To measure an update, pass `sample_autarky 2C 2.5C` on both sides.
 Add `--backend highs` to use the optional direct HiGHS adapter across
 successive budgets with the same network. Use `uv run --locked --extra highs`
 for that command. The default SciPy backend starts a fresh LP each time.
+For a solver comparison, use `--backend highs --solver ipm` or
+`--backend highs --solver hipo` in an environment with the corresponding
+solver available. HiPO requires matching extras. Keep upstream HiGHS and
+TZ-HiGHS in separate environments. Both supply the same `highspy` module.
 
 The audit sends the decisions back through the original expressions,
 including each maximum before reformulation. Source balances and costs
