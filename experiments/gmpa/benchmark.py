@@ -13,7 +13,7 @@ from statistics import median
 from time import perf_counter
 
 from adapter import load_case, source_network
-from samples import BASE_TIMESTEPS, CASES
+from samples import BASE_TIMESTEPS, CASES, log_options
 
 import stevfns as st
 
@@ -78,7 +78,7 @@ def measure(args: argparse.Namespace, targets: dict[str, float]) -> list[dict[st
         start = perf_counter()
         if fresh:
             backend = (
-                TimedHighs(presolve=args.presolve, solver=args.solver)
+                TimedHighs(presolve=args.presolve, solver=args.solver, **args.log)
                 if args.backend == "highs"
                 else st.SciPyBackend()
             )
@@ -136,6 +136,7 @@ def main() -> None:
     parser.add_argument("--timesteps", type=int, default=BASE_TIMESTEPS)
     parser.add_argument("--backend", choices=("scipy", "highs"), default="scipy")
     parser.add_argument("--presolve", choices=("choose", "off", "on"), default="choose")
+    parser.add_argument("--solver-log", type=Path, help="New file for HiGHS iteration logs")
     parser.add_argument(
         "--solver", choices=("choose", "simplex", "ipm", "hipo"), default="choose"
     )
@@ -146,12 +147,15 @@ def main() -> None:
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("Expected at least one run")
-    if args.backend != "highs" and (args.presolve != "choose" or args.solver != "choose"):
-        parser.error("--presolve and --solver require --backend highs")
+    if args.backend != "highs" and (
+        args.presolve != "choose" or args.solver != "choose" or args.solver_log
+    ):
+        parser.error("--presolve, --solver and --solver-log require --backend highs")
     if args.output.exists():
         parser.error("Use a new report file")
     source = revision(args.repository)
     try:
+        args.log = log_options(args.solver_log, args.output)
         targets = reference_targets(args, source)
     except ValueError as exc:
         parser.error(str(exc))
@@ -170,6 +174,7 @@ def main() -> None:
         "backend": args.backend,
         "presolve": args.presolve if args.backend == "highs" else None,
         "highs_solver": args.solver if args.backend == "highs" else None,
+        "solver_logging": bool(args.log),
         "fresh": args.fresh,
         "runs": [],
     }

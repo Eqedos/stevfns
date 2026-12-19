@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 from adapter import Asset, Case, Endpoint, Expressions
 from benchmark import TimedHighs, highs_packages, measure, reference_targets
-from samples import CASES, read_structure
+from samples import CASES, log_options, read_structure
 
 import stevfns as st
 
@@ -97,6 +97,24 @@ def check_sampling(folder: Path) -> None:
         reference_targets(args, "source")
 
 
+def check_logging(folder: Path) -> None:
+    path = folder / "logs/highs.log"
+    output = folder / "report.json"
+    assert log_options(None, output) == {}
+    with np.testing.assert_raises(ValueError):
+        log_options(output, output)
+    options = log_options(path, output)
+    if find_spec("highspy"):
+        network, _ = fixture().network()
+        result = network.optimize(backend=TimedHighs(**options))
+        assert math.isclose(result.objective, 36, abs_tol=1e-6)
+        assert "Optimal" in path.read_text()
+    else:
+        path.touch()
+    with np.testing.assert_raises(ValueError):
+        log_options(path, output)
+
+
 def check_series() -> None:
     def load(repository, case, scenario, *, timesteps):
         assert timesteps == 1200
@@ -113,6 +131,7 @@ def check_series() -> None:
             backend="highs" if find_spec("highspy") else "scipy",
             presolve="off",
             solver="choose",
+            log={},
             fresh=fresh,
         )
         with patch("benchmark.load_case", side_effect=load) as loader:
@@ -146,6 +165,7 @@ def run() -> None:
         raise RuntimeError("Run with assertions enabled")
     with TemporaryDirectory() as folder:
         check_sampling(Path(folder))
+        check_logging(Path(folder))
     check_distributions()
     check_series()
     backends = [st.SciPyBackend(), st.CVXPYBackend()]

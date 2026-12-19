@@ -18,7 +18,7 @@ from time import perf_counter
 
 import cvxpy as cp
 import pandas as pd
-from samples import BASE_TIMESTEPS, CASES, read_structure
+from samples import BASE_TIMESTEPS, CASES, log_options, read_structure
 
 
 def main() -> None:
@@ -26,10 +26,12 @@ def main() -> None:
     parser.add_argument("case", choices=CASES)
     parser.add_argument("scenarios", nargs="+")
     parser.add_argument("--timesteps", type=int, default=BASE_TIMESTEPS)
+    parser.add_argument("--solver-log", type=Path, help="New file for HiGHS iteration logs")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Use a new output path")
+    log = log_options(args.solver_log, args.output)
     root = Path.cwd()
     path = root / "data/case_study" / args.case
     if not path.is_dir():
@@ -40,6 +42,7 @@ def main() -> None:
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "case": args.case,
         "timesteps": args.timesteps,
+        "solver_logging": bool(log),
         "python": platform.python_version(),
         "packages": {
             key: version(key) for key in ("scipy", "numpy", "pandas", "cvxpy", "highspy")
@@ -74,7 +77,7 @@ def main() -> None:
         if "failed to update" in messages.getvalue():
             raise ValueError(messages.getvalue())
         problem = network.problem
-        problem.solve(solver=cp.HIGHS, presolve="off")
+        problem.solve(solver=cp.HIGHS, presolve="off", **log)
         end = perf_counter()
         if problem.status != cp.OPTIMAL or not math.isfinite(problem.value):
             raise RuntimeError(f"{scenario} did not solve to optimality")
