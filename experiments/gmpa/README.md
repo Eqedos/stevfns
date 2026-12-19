@@ -138,6 +138,10 @@ timings. To measure an update, pass `sample_autarky 2C 2.5C` on both sides.
 For long runs, add `--solver-log PATH` to either HiGHS command to record
 iteration counts and remaining infeasibilities. Use a new log file per
 command. Logging is off by default and its overhead is included when enabled.
+If HiGHS reports optimality but the independent balance check fails,
+rerun both commands with `--tight-primal` and new report paths. This sets
+HiGHS' primal feasibility tolerance to 1e-9. Keep these measurements
+separate from the defaults. The original acceptance checks stay in force.
 Add `--backend highs` to use the optional direct HiGHS adapter across
 successive budgets with the same network. Use `uv run --locked --extra highs`
 for that command. The default SciPy backend starts a fresh LP each time.

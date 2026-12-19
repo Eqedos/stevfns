@@ -8,14 +8,19 @@ CASES = ("sample_autarky", "sample_collab", "sample_collab_2", "sample_collab_4"
 BASE_TIMESTEPS = 25 * 24  # One sampled day in each year of the project.
 
 
-def log_options(path: Path | None, output: Path) -> dict[str, str | bool]:
-    """Opt in to HiGHS iteration logging without sending logs to the console."""
-    if path is None:
-        return {}
-    if path.exists() or path.resolve() == output.resolve():
-        raise ValueError("Use a new solver log path distinct from the JSON report")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return {"output_flag": True, "log_to_console": False, "log_file": str(path.resolve())}
+def highs_options(
+    path: Path | None, output: Path, *, tight_primal: bool = False
+) -> dict[str, str | bool | float]:
+    """Set optional native controls without changing any independent checks."""
+    options: dict[str, str | bool | float] = {}
+    if tight_primal:
+        options["primal_feasibility_tolerance"] = 1e-9
+    if path is not None:
+        if path.exists() or path.resolve() == output.resolve():
+            raise ValueError("Use a new solver log path distinct from the JSON report")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        options.update(output_flag=True, log_to_console=False, log_file=str(path.resolve()))
+    return options
 
 
 def read_structure(folder: Path, timesteps: int) -> pd.DataFrame:

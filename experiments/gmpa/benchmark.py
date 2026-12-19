@@ -13,7 +13,7 @@ from statistics import median
 from time import perf_counter
 
 from adapter import load_case, source_network
-from samples import BASE_TIMESTEPS, CASES, log_options
+from samples import BASE_TIMESTEPS, CASES, highs_options
 
 import stevfns as st
 
@@ -78,7 +78,7 @@ def measure(args: argparse.Namespace, targets: dict[str, float]) -> list[dict[st
         start = perf_counter()
         if fresh:
             backend = (
-                TimedHighs(presolve=args.presolve, solver=args.solver, **args.log)
+                TimedHighs(presolve=args.presolve, solver=args.solver, **args.options)
                 if args.backend == "highs"
                 else st.SciPyBackend()
             )
@@ -138,6 +138,9 @@ def main() -> None:
     parser.add_argument("--presolve", choices=("choose", "off", "on"), default="choose")
     parser.add_argument("--solver-log", type=Path, help="New file for HiGHS iteration logs")
     parser.add_argument(
+        "--tight-primal", action="store_true", help="Set HiGHS primal tolerance to 1e-9"
+    )
+    parser.add_argument(
         "--solver", choices=("choose", "simplex", "ipm", "hipo"), default="choose"
     )
     parser.add_argument("--fresh", action="store_true", help="Rebuild for every scenario")
@@ -148,14 +151,19 @@ def main() -> None:
     if args.repeat < 1:
         parser.error("Expected at least one run")
     if args.backend != "highs" and (
-        args.presolve != "choose" or args.solver != "choose" or args.solver_log
+        args.presolve != "choose"
+        or args.solver != "choose"
+        or args.solver_log
+        or args.tight_primal
     ):
-        parser.error("--presolve, --solver and --solver-log require --backend highs")
+        parser.error("Native solver options require --backend highs")
     if args.output.exists():
         parser.error("Use a new report file")
     source = revision(args.repository)
     try:
-        args.log = log_options(args.solver_log, args.output)
+        args.options = highs_options(
+            args.solver_log, args.output, tight_primal=args.tight_primal
+        )
         targets = reference_targets(args, source)
     except ValueError as exc:
         parser.error(str(exc))
@@ -174,7 +182,8 @@ def main() -> None:
         "backend": args.backend,
         "presolve": args.presolve if args.backend == "highs" else None,
         "highs_solver": args.solver if args.backend == "highs" else None,
-        "solver_logging": bool(args.log),
+        "solver_logging": args.solver_log is not None,
+        "primal_feasibility_tolerance": args.options.get("primal_feasibility_tolerance"),
         "fresh": args.fresh,
         "runs": [],
     }

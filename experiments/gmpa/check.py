@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 from adapter import Asset, Case, Endpoint, Expressions
 from benchmark import TimedHighs, highs_packages, measure, reference_targets
-from samples import CASES, log_options, read_structure
+from samples import CASES, highs_options, read_structure
 
 import stevfns as st
 
@@ -100,10 +100,13 @@ def check_sampling(folder: Path) -> None:
 def check_logging(folder: Path) -> None:
     path = folder / "logs/highs.log"
     output = folder / "report.json"
-    assert log_options(None, output) == {}
+    assert highs_options(None, output) == {}
+    tight = highs_options(None, output, tight_primal=True)
+    assert tight == {"primal_feasibility_tolerance": 1e-9}
     with np.testing.assert_raises(ValueError):
-        log_options(output, output)
-    options = log_options(path, output)
+        highs_options(output, output)
+    options = highs_options(path, output, tight_primal=True)
+    assert options.items() >= tight.items()
     if find_spec("highspy"):
         network, _ = fixture().network()
         result = network.optimize(backend=TimedHighs(**options))
@@ -112,7 +115,7 @@ def check_logging(folder: Path) -> None:
     else:
         path.touch()
     with np.testing.assert_raises(ValueError):
-        log_options(path, output)
+        highs_options(path, output)
 
 
 def check_series() -> None:
@@ -131,7 +134,7 @@ def check_series() -> None:
             backend="highs" if find_spec("highspy") else "scipy",
             presolve="off",
             solver="choose",
-            log={},
+            options={},
             fresh=fresh,
         )
         with patch("benchmark.load_case", side_effect=load) as loader:
