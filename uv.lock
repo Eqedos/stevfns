@@ -1755,11 +1755,11 @@ highs = [
 pardiso = [
     { name = "highspy" },
     { name = "pydiso", marker = "python_full_version >= '3.12' and ((platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32'))" },
-    { name = "pymetis" },
+    { name = "pymetis", marker = "sys_platform != 'win32'" },
 ]
 screened = [
     { name = "highspy" },
-    { name = "pymetis" },
+    { name = "pymetis", marker = "sys_platform != 'win32'" },
 ]
 
 [package.dev-dependencies]
@@ -1785,8 +1785,8 @@ requires-dist = [
     { name = "numpy", specifier = ">=2" },
     { name = "pandas", specifier = ">=2.2.2" },
     { name = "pydiso", marker = "python_full_version >= '3.12' and ((platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'pardiso') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'pardiso'))", specifier = ">=0.3.1,<0.4" },
-    { name = "pymetis", marker = "extra == 'pardiso'", specifier = ">=2025.2.2" },
-    { name = "pymetis", marker = "extra == 'screened'", specifier = ">=2025.2.2" },
+    { name = "pymetis", marker = "sys_platform != 'win32' and extra == 'pardiso'", specifier = ">=2025.2.2" },
+    { name = "pymetis", marker = "sys_platform != 'win32' and extra == 'screened'", specifier = ">=2025.2.2" },
     { name = "scipy", specifier = ">=1.13" },
 ]
 provides-extras = ["highs", "screened", "pardiso"]

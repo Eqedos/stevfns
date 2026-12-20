@@ -54,6 +54,8 @@
   Newton pattern. Test both factorizations with `uv run --locked --extra
   pardiso pytest` on x86-64 Linux or Windows with Python 3.12+. Always
   reoptimize the full LP after preparing a basis for a parameter update.
+  Keep Windows installs independent of PyMetis builds. Test both sparse
+  factorizations without PyMetis and preserve the original LP ordering.
 - Lift convex piecewise linear rules only in a direction where lowering
   the auxiliary variable preserves feasibility and cannot increase cost.
   Keep equality rows affine. Check the projected solution and objective
