@@ -167,7 +167,7 @@ class NewtonSystem:
         self.entries[n : self.size] = -s[self.rows] - regularization
         np.multiply(self.uw, self.u[self.ui], out=self.u_terms)
         np.multiply(self.vw, self.v[self.vi], out=self.v_terms)
-        values = np.bincount(self.scatter, self.entries)
+        values = np.bincount(self.scatter, self.entries).astype(np.float64, copy=False)
         self.lu = self.ordering.factor(values, pivot)
 
     def solve(self, primal: Vector, dual: Vector) -> tuple[Vector, Vector]:
