@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from stevfns.solution import Solution
+from stevfns.model import Model, Variable
+from stevfns.solution import Solution, UnsupportedModelError
 
 from ._interior import Estimate, estimate
 from ._linear import LinearProgram
 from ._newton import Indices, Mask, Vector
+from ._piecewise import linearize, project
 from .highs import HighsBackend, _Session
 
 if TYPE_CHECKING:
@@ -48,6 +50,8 @@ class ScreeningStats:
     estimate_s: float
     highs_s: float
     certificate: Certificate | None
+    auxiliary_columns: int = 0
+    auxiliary_rows: int = 0
 
 
 def _certificate(lp: LinearProgram, x: Vector, w: Vector) -> Certificate:
@@ -261,8 +265,9 @@ class ScreenedHighsBackend(HighsBackend):
     Install stevfns[screened]. The screen targets large continuous planning
     LPs with arbitrary variable bounds. Smaller and dense LPs go directly
     to HiGHS. A failed estimate or certificate also falls back to the
-    unmodified LP. No solution is reused
-    without checking the current costs, limits, and all original equations.
+    unmodified LP. Convex piecewise linear costs and inequalities involving
+    maximum or absolute value can use an exact LP reformulation. Equality
+    balances must be affine. Integer decisions are never relaxed.
     """
 
     def __init__(self, *, min_columns: int = 25_000, log_file: str | None = None) -> None:
@@ -278,7 +283,34 @@ class ScreenedHighsBackend(HighsBackend):
             options.update(output_flag=True, log_to_console=False, log_file=log_file)
         super().__init__(**options)
         self._min_columns = min_columns
+        self._lifted_for: tuple[Variable, ...] | None = None
         self.last_run: ScreeningStats | None = None
+
+    def _run(self, model: Model, session: _Session | None) -> tuple[Solution, _Session]:
+        # Affine LPs pay no extra expression traversal. Only attempt a
+        # reformulation when affine assembly rejects the original rules.
+        previous = None
+        if session is not None and model.variables is self._lifted_for:
+            previous = session.model
+        else:
+            self._lifted_for = None
+            try:
+                return super()._run(model, session)
+            except UnsupportedModelError:
+                if any(v.state.kind != "continuous" for v in model.variables):
+                    raise
+                session = None
+        lifted = linearize(model, previous)
+        result, session = super()._run(lifted, session)
+        original = project(model, lifted, result)
+        self._lifted_for = model.variables
+        if self.last_run is not None:
+            self.last_run = replace(
+                self.last_run,
+                auxiliary_columns=len(lifted.variables) - len(model.variables),
+                auxiliary_rows=len(lifted.rows) - len(model.rows),
+            )
+        return original, session
 
     def _eligible(self, lp: LinearProgram) -> bool:
         return bool(

@@ -150,13 +150,15 @@ class HighsBackend:
             return Solution((), "constant")
         with self._lock:
             session, self._session = self._session, None
-            reused = session is not None and session.update(model)
-            if not reused or session is None:
-                check_fixed_rows(model)
-                session = _Session(model, self._options)
-            result = self._solve_session(session, reused)
-            self._session = session
+            result, self._session = self._run(model, session)
             return result
+
+    def _run(self, model: Model, session: _Session | None) -> tuple[Solution, _Session]:
+        reused = session is not None and session.update(model)
+        if not reused or session is None:
+            check_fixed_rows(model)
+            session = _Session(model, self._options)
+        return self._solve_session(session, reused), session
 
     def _solve_session(self, session: _Session, reused: bool) -> Solution:
         return session.solve()

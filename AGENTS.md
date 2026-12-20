@@ -48,5 +48,9 @@
   original row, column and bound, including dual feasibility, objective gap
   and complementarity. Fall back to the full LP if certification fails.
   Run `uv run --locked --extra screened pytest` to exercise nested dissection.
+- Lift convex piecewise linear rules only in a direction where lowering
+  the auxiliary variable preserves feasibility and cannot increase cost.
+  Keep equality rows affine. Check the projected solution and objective
+  against the original rules and keep auxiliary columns and prices private.
 - Group repeated CVXPY expressions by tree structure and constant sign. Test
   that grouped rows restore original dual ordering and preserve integer masks.
