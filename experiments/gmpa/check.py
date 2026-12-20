@@ -1,6 +1,7 @@
 """Exercise sample translation with small, independent model fixtures."""
 
 import argparse
+import gc
 import json
 import math
 from importlib.metadata import PackageNotFoundError
@@ -13,7 +14,7 @@ import cvxpy as cp
 import numpy as np
 import pandas as pd
 from adapter import Asset, Case, Endpoint, Expressions
-from benchmark import TimedHighs, highs_packages, measure, reference_targets
+from benchmark import TimedHighs, defer_collection, highs_packages, measure, reference_targets
 from samples import CASES, highs_options, read_structure
 
 import stevfns as st
@@ -145,6 +146,19 @@ def check_series() -> None:
             assert all(0 <= row["highs_s"] <= row["optimize_s"] for row in rows)
 
 
+def check_collection() -> None:
+    enabled = gc.isenabled()
+    with defer_collection(False):
+        assert gc.isenabled() == enabled
+    with np.testing.assert_raises(RuntimeError), defer_collection(True):
+        assert not gc.isenabled()
+        with defer_collection(True):
+            assert not gc.isenabled()
+        assert not gc.isenabled()
+        raise RuntimeError("Failed series")
+    assert gc.isenabled() == enabled
+
+
 def check_distributions() -> None:
     installed = {"tz-highspy": "1", "tz-highspy-extras": "1"}
 
@@ -170,6 +184,7 @@ def run() -> None:
         check_sampling(Path(folder))
         check_logging(Path(folder))
     check_distributions()
+    check_collection()
     check_series()
     backends = [st.SciPyBackend(), st.CVXPYBackend()]
     if find_spec("highspy"):

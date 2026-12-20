@@ -130,6 +130,12 @@ timer covers compilation, solving, independent feasibility checks and
 objective evaluation. Total time excludes imports, CSV export and the
 additional audit. Use `--fresh` to rebuild for each scenario. The JSON
 records all per-scenario times and the median total across series.
+For large asset graphs, use `--defer-gc` to postpone Python's cyclic
+garbage collection until the end of each series. This can increase peak
+memory, especially with `--fresh`. The flag affects the local benchmark
+process only. Compare `series_wall_s` for elapsed time including source
+replay, checks, reporting and the deferred collection. The per-scenario
+`total_s` still ends after objective evaluation.
 For the original model, `total_s` includes the structure and network build
 only on the first scenario. `solve_call_s` includes CVXPY compilation.
 `highs_s` on both paths is the native HiGHS run time for that solve alone.

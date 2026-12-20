@@ -7,6 +7,8 @@ import gc
 import json
 import platform
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from statistics import median
@@ -16,6 +18,19 @@ from adapter import load_case, source_network
 from samples import BASE_TIMESTEPS, CASES, highs_options
 
 import stevfns as st
+
+
+@contextmanager
+def defer_collection(enabled: bool) -> Iterator[None]:
+    """Avoid scanning the growing asset graph in the single-process benchmark."""
+    restore = enabled and gc.isenabled()
+    if restore:
+        gc.disable()
+    try:
+        yield
+    finally:
+        if restore:
+            gc.enable()
 
 
 def revision(path: Path) -> str:
@@ -144,6 +159,9 @@ def main() -> None:
         "--solver", choices=("choose", "simplex", "ipm", "hipo"), default="choose"
     )
     parser.add_argument("--fresh", action="store_true", help="Rebuild for every scenario")
+    parser.add_argument(
+        "--defer-gc", action="store_true", help="Defer cyclic collection until each series ends"
+    )
     parser.add_argument("--repeat", type=int, default=3, help="Independent series from scratch")
     parser.add_argument("--reference", type=Path, help="JSON from reference.py")
     parser.add_argument("--output", type=Path, required=True)
@@ -185,11 +203,18 @@ def main() -> None:
         "solver_logging": args.solver_log is not None,
         "primal_feasibility_tolerance": args.options.get("primal_feasibility_tolerance"),
         "fresh": args.fresh,
+        "defer_gc": args.defer_gc,
         "runs": [],
+        "series_wall_s": [],
     }
     for _ in range(args.repeat):
         gc.collect()
-        report["runs"].append(measure(args, targets))
+        start = perf_counter()
+        with defer_collection(args.defer_gc):
+            report["runs"].append(measure(args, targets))
+        if args.defer_gc:
+            gc.collect()
+        report["series_wall_s"].append(perf_counter() - start)
     total = median(sum(v["total_s"] for v in run) for run in report["runs"])
     report["median_total_s"] = total
     print(f"Series median {total:.4f}s including setup, excluding imports and source replay")
