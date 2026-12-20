@@ -27,8 +27,12 @@ formulation and pass its report to `--reference` when checking a new case.
 
 The [parameter test revision](https://github.com/MOYA-Analytics/stevfns-gmpa/tree/d0696fcae99acaaf1da9517446a1e0a361718c3b)
 includes the Singapore wind correction. Run both commands against the same
-clean checkout. The example uses four days per year and the original model's
-HiGHS setting (`presolve=off`). Use a new output path for each run.
+clean checkout. This example samples four days per year. It keeps the original
+model's `presolve=off` and sets both HiGHS feasibility tolerances to `1e-9`
+to match the screened backend. At 2,400 steps the default tolerances can
+produce a cost difference larger than the independent `1e-6` check.
+For a shorter first run, change 2400 to 600 throughout. Use a new output
+path for each run.
 
 ```sh
 root="$PWD"
@@ -39,9 +43,9 @@ git clone --branch dev/params-test https://github.com/MOYA-Analytics/stevfns-gmp
   cd "$source_dir"
   git switch --detach d0696fcae99acaaf1da9517446a1e0a361718c3b
   uv sync --locked
-  uv run --locked python "$root/experiments/gmpa/reference.py" sample_collab_4 2C --timesteps 2400 --output "$report/four-2400-source.json"
+  uv run --locked python "$root/experiments/gmpa/reference.py" sample_collab_4 2C --timesteps 2400 --tight-primal --tight-dual --output "$report/four-2400-source.json"
 )
-uv run --locked --extra highs python experiments/gmpa/benchmark.py "$source_dir" sample_collab_4 2C --timesteps 2400 --backend highs --presolve off --reference "$report/four-2400-source.json" --output "$report/four-2400-local.json"
+uv run --locked --extra screened python experiments/gmpa/benchmark.py "$source_dir" sample_collab_4 2C --timesteps 2400 --backend screened --defer-gc --repeat 1 --reference "$report/four-2400-source.json" --output "$report/four-2400-screened.json"
 ```
 
 | Case | Countries | Assets | Shipped scenarios |
@@ -75,12 +79,13 @@ Two details affect interpretation at this revision.
 )
 ```
 
-Omit `--presolve off` for the native backend's default. To use exactly the
-same solver build and Python packages as the original model, run the local
-benchmark with the GMPA interpreter and point it at this checkout's source.
+To compare with direct HiGHS on the translated model, use the GMPA
+interpreter and point it at this checkout's source. This uses the same
+solver build and Python packages as the original. Omit `--presolve off`
+to let HiGHS choose its presolve strategy.
 
 ```sh
-PYTHONPATH="$root/src" "$source_dir/.venv/bin/python" experiments/gmpa/benchmark.py "$source_dir" sample_collab_4 2C --timesteps 2400 --backend highs --presolve off --reference "$report/four-2400-source.json" --output "$report/four-2400-matched.json"
+PYTHONPATH="$root/src" "$source_dir/.venv/bin/python" experiments/gmpa/benchmark.py "$source_dir" sample_collab_4 2C --timesteps 2400 --backend highs --presolve off --tight-primal --tight-dual --defer-gc --repeat 1 --reference "$report/four-2400-source.json" --output "$report/four-2400-matched.json"
 ```
 
 ## Reproduce earlier cases
@@ -189,13 +194,7 @@ For a solver comparison, use `--backend highs --solver ipm` or
 solver available. HiPO requires matching extras. Keep upstream HiGHS and
 TZ-HiGHS in separate environments. Both supply the same `highspy` module.
 
-For the experimental CPU solver, use a separate output file.
-
-```sh
-uv run --locked --extra screened python experiments/gmpa/benchmark.py "$source_dir" sample_collab_4 2C --timesteps 2400 --backend screened --defer-gc --repeat 1 --reference "$report/four-2400-source.json" --output "$report/four-2400-screened.json"
-```
-
-The `screening` record distinguishes a certified restricted solve
+For `--backend screened`, the `screening` record distinguishes a certified restricted solve
 (`screened`), an ineligible problem solved directly (`direct`), a full
 solve after an unsuccessful attempt (`fallback`) and a new solve using the
 previous LP (`updated`). The backend sets both native feasibility tolerances
