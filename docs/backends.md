@@ -89,3 +89,41 @@ Create one `backend = st.HighsBackend()` and keep passing it to
 side updates can reuse the native LP and its simplex basis. A new network
 layout or changed matrix coefficients trigger a rebuild. Use one instance
 per independently evolving problem. Keyword options go to highspy.
+
+## Screened HiGHS
+
+Install `stevfns[screened]` and use `backend = st.ScreenedHighsBackend()`.
+This experimental CPU backend handles continuous LPs, including negative,
+fixed, free and two-sided variable bounds. It uses the compiled matrix, so
+the number of assets, time steps, locations and scenarios can vary.
+
+The [order example](../examples/order_fulfillment.py) uses two exact LP
+reformulations. For a cost `maximum(a, b)`, minimize a new variable with
+lower limits `a` and `b`. For `abs(x)`, use limits `x` and `-x`. The same
+construction works inside convex upper limits, convex withdrawals and
+concave supplies at curtailing resources. For example, the residual
+`demand - (capacity - maximum(a, b)) <= 0` can only improve when the
+auxiliary variable is lowered to its minimum. The solver checks that
+direction after applying all signs. Exact balances must stay affine.
+The argument of an absolute value must also be affine. Other nonlinear
+expressions and integer decisions raise `UnsupportedModelError`. The public
+result contains the original decisions, expressions and row prices.
+
+Screening targets sparse LPs with at least `min_columns` connected
+decisions (default 25,000). Independent small problems and dense LPs go
+directly to HiGHS. The interior iteration proposes columns to keep and
+limits that may bind. HiGHS solves restricted primal and dual LPs. Before
+accepting them the backend checks every original LP row and bound, dual
+feasibility, the absolute primal-dual gap and the sum of absolute
+complementarity products. All four errors must be at most 1e-7 in the
+unscaled LP. On failure it solves the unrestricted LP with HiGHS.
+Piecewise rules also get a check against the original objective and
+constraints. The native primal and dual feasibility tolerances are 1e-9.
+
+Reuse the backend for cost and right-hand side changes. Inspect
+`backend.last_run.method` after a nonconstant solve to see whether screening
+succeeded (`screened`), the full LP ran directly (`direct`), a screen
+failed (`fallback`), or an existing LP was reoptimized (`updated`).
+`last_run.certificate` describes a successful screen. Compare end-to-end
+times on your cases, since estimating a solution can cost more than a
+direct solve and a fallback pays for both.

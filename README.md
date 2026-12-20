@@ -93,6 +93,15 @@ The library rejects unsupported expressions. It does not approximate
 nonconvex equalities or relax integrality. Mixed-integer nonlinear models
 require a compatible solver installed separately.
 
+For large continuous problems, try the [screened backend](docs/backends.md#screened-highs).
+It can also turn convex piecewise linear costs and limits into an equivalent LP.
+The [order fulfilment example](examples/order_fulfillment.py) combines a tiered
+rate with an absolute deviation penalty and a one-day shipping delay.
+
+```sh
+uv run --locked --extra screened python examples/order_fulfillment.py
+```
+
 ## Read the solution
 
 `result.objective` is total expected cost. The following pandas objects
