@@ -26,6 +26,10 @@ second clone and the detached checkout. Substitute its path for
 `../stevfns-gmpa` throughout. The runner executes the asset code from
 that directory.
 
+On Windows the screened solver uses the ordering routines included with
+SuperLU or PARDISO. You can use the same commands without installing
+PyMetis or a C++ compiler.
+
 ## 2. Solve one case and save the tables
 
 From the `stevfns` folder, run this command once.
@@ -63,11 +67,14 @@ ignored by Git.
 The original solve can take considerably longer. Run it from the **GMPA
 folder** so it uses GMPA's own dependencies. Then return to the solver
 folder and pass the reference report to the same case, scenario and horizon.
+The two tolerance flags set HiGHS' primal and dual feasibility tolerances
+to `1e-9`, matching the screened solver. This matters in particular for
+the 2,400-step case.
 
 ```sh
 cd ../stevfns-gmpa
 uv sync --locked
-uv run --locked python ../stevfns/experiments/gmpa/reference.py sample_collab_4 2C --timesteps 600 --output ../stevfns/benchmark-results/gmpa/four-original.json
+uv run --locked python ../stevfns/experiments/gmpa/reference.py sample_collab_4 2C --timesteps 600 --tight-primal --tight-dual --output ../stevfns/benchmark-results/gmpa/four-original.json
 cd ../stevfns
 uv run --locked --extra screened python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_collab_4 2C --timesteps 600 --backend screened --defer-gc --repeat 1 --reference benchmark-results/gmpa/four-original.json --output benchmark-results/gmpa/four-checked.json
 ```
@@ -78,12 +85,10 @@ files unchanged between runs. The scripts compare the GMPA commit,
 case, scenario, horizon and input table checksums. Profile files must
 also match. Multiple optimal schedules can have the same cost.
 
-If the comparison fails, check the inputs first. For a numerical retry
-add `--tight-primal --tight-dual` to the **original** command and use a new
-report path. Pass that new path to `--reference` in the local command.
-These flags match the screened backend's solver tolerances of `1e-9`.
-Keep the original run separate and report a speedup only if the comparison
-passes.
+If the comparison fails, check the inputs and sample size first. If you
+already have an original run that used default tolerances, keep that file
+and run step 3 with fresh output paths. Report a speedup only when the
+comparison passes.
 
 ### Optional faster CPU solve
 
@@ -107,8 +112,7 @@ $env:KMP_BLOCKTIME = "0"
 $env:MKL_DYNAMIC = "FALSE"
 ```
 
-Then run this command in the same terminal. It uses the reference file
-from step 3. If you used the tighter tolerances, substitute that report.
+Then run this command in the same terminal with the reference from step 3.
 
 ```sh
 uv run --locked --extra pardiso python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_collab_4 2C --timesteps 600 --backend screened --factorization pardiso --defer-gc --repeat 1 --reference benchmark-results/gmpa/four-original.json --output benchmark-results/gmpa/four-parallel.json
