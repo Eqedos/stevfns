@@ -1,0 +1,133 @@
+# Run a GMPA case with STEVFNs
+
+This walkthrough solves the four-country `2C` sample on a CPU, exports
+decisions and prices, and shows how to check the answer against the original
+GMPA model. You can also point the runner at a case you already have.
+
+## 1. Set up two folders
+
+Use Git and [uv](https://docs.astral.sh/uv/). Run these commands in a new
+working directory. They work in Bash and PowerShell. The solver is on
+`main`. The commands pin the GMPA inputs to the revision with the Singapore
+wind correction. Each project keeps its own Python environment.
+
+```sh
+git clone --branch main --single-branch https://github.com/Eqedos/stevfns.git stevfns
+git clone --branch dev/params-test --single-branch https://github.com/MOYA-Analytics/stevfns-gmpa.git stevfns-gmpa
+git -C stevfns-gmpa switch --detach d0696fcae99acaaf1da9517446a1e0a361718c3b
+cd stevfns
+uv sync --locked --extra screened
+uv run --locked --extra screened python experiments/gmpa/check.py
+```
+
+The last command checks a small built-in model. Look for a line ending
+in `passed.` If you already have a trusted GMPA checkout, you can skip the
+second clone and the detached checkout. Substitute its path for
+`../stevfns-gmpa` throughout. The runner executes the asset code from
+that directory.
+
+## 2. Solve one case and save the tables
+
+From the `stevfns` folder, run this command once.
+
+```sh
+uv run --locked --extra screened python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_collab_4 2C --timesteps 600 --backend screened --defer-gc --repeat 1 --output benchmark-results/gmpa/four.json --export benchmark-results/gmpa/four-tables
+```
+
+This sample has 187 assets in Singapore, Indonesia, Thailand and Vietnam.
+The number printed after `2C` is the objective in billion USD. The runner
+checks the original asset balances and cost before exporting the solution.
+
+Open `benchmark-results/gmpa/four-tables/1/1/`. The two numbers select
+the first run and its first scenario.
+
+| File | What to look at |
+| --- | --- |
+| `costs.csv` | Sum `weighted_cost` to reproduce the objective. |
+| `flows.csv` | Group by `resource` and `resource_time` for arrivals and withdrawals. The process time is zero because each asset holds its whole trajectory. |
+| `balances.csv` | Check `net_inflow`, `curtailment` and `dual` at each resource and time. The dual is for withdrawals minus supplies. |
+| `states.csv` | Inspect dispatch, investment and stock by asset and indexed state name. The importer also adds peak variables. |
+
+The JSON report is at `benchmark-results/gmpa/four.json`. Open
+`runs[0][0]` for the scenario. Check `source_violation` and
+`source_objective_difference` against the absolute tolerance of `1e-6`.
+These measure agreement with the original expressions at the returned
+decisions. To compare with an independent optimum, run step 3.
+
+Use a **new JSON name and export directory** on each run. Omit `--export`
+for timings alone. All generated files under `benchmark-results/` are
+ignored by Git.
+
+## 3. Compare with the original model
+
+The original solve can take considerably longer. Run it from the **GMPA
+folder** so it uses GMPA's own dependencies. Then return to the solver
+folder and pass the reference report to the same case, scenario and horizon.
+
+```sh
+cd ../stevfns-gmpa
+uv sync --locked
+uv run --locked python ../stevfns/experiments/gmpa/reference.py sample_collab_4 2C --timesteps 600 --output ../stevfns/benchmark-results/gmpa/four-original.json
+cd ../stevfns
+uv run --locked --extra screened python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_collab_4 2C --timesteps 600 --backend screened --defer-gc --repeat 1 --reference benchmark-results/gmpa/four-original.json --output benchmark-results/gmpa/four-checked.json
+```
+
+Compare `objective` and `reference` in the checked report. The run stops
+if the absolute difference reaches `1e-6`. Keep both checkouts and input
+files unchanged between runs. The scripts compare the GMPA commit,
+case, scenario, horizon and input table checksums. Profile files must
+also match. Multiple optimal schedules can have the same cost.
+
+If the comparison fails, check the inputs first. For a numerical retry
+add `--tight-primal --tight-dual` to the **original** command and use a new
+report path. Pass that new path to `--reference` in the local command.
+These flags match the screened backend's solver tolerances of `1e-9`.
+Keep the original run separate and report a speedup only if the comparison
+passes.
+
+## 4. Change the case or horizon
+
+- **More time steps** — For the supplied 25-year samples, use 600, 1200
+  or 2400 on both commands for one, two or four sampled days per year.
+  The loader treats the one-year Thailand and Vietnam demand profiles
+  differently from the 25-year files. See the [sampling notes](experiments/gmpa/README.md#run-the-25-year-samples).
+- **Your own case** — Replace `sample_collab_4` with its folder name under
+  `data/case_study/` and `2C` with its scenario folder name. Omit
+  `--timesteps` on both commands to preserve the source schedule. Check
+  the [required CSV files](experiments/gmpa/README.md#bring-another-case).
+- **Indonesia and Malaysia** — At the pinned revision, `sample_collab_2`
+  asks for an old Malaysia demand filename. Follow the [verified rename
+  procedure](experiments/gmpa/README.md#run-the-25-year-samples) in a
+  separate checkout before running either command.
+- **Indonesia with two budgets** — Run the following from `stevfns`.
+  The second scenario reuses the model for a budget change. Add
+  `--fresh` for separate builds or when technology inputs differ.
+
+```sh
+uv run --locked --extra screened python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_autarky 2C 2.5C --timesteps 600 --backend screened --defer-gc --repeat 1 --output benchmark-results/gmpa/indonesia.json --export benchmark-results/gmpa/indonesia-tables
+```
+
+Look in `1/1/` for `2C` and `1/2/` for `2.5C`.
+
+## Interpret the solver choice
+
+The runner translates supported continuous GMPA assets into linear programs.
+It can represent peak capacity limits exactly. A new type of asset may
+need a translation rule. Integer investment choices and general nonlinear
+rules are outside this solver's scope. Resolve unsupported rules in the
+model before comparing costs.
+
+| `screening.method` | Meaning |
+| --- | --- |
+| `screened` | A smaller solve passed the full LP checks. `certificate` records the four errors. |
+| `direct` | HiGHS solved the full problem immediately, common on small cases. |
+| `fallback` | The estimate or its checks failed, so HiGHS solved the full problem. |
+| `updated` | HiGHS reoptimized the existing LP after a change. |
+
+Compare `total_s` across fresh runs and compare budget updates separately.
+It covers loading, translation, solving and evaluating the result. It
+excludes imports, source replay and CSV export. Use `series_wall_s` for
+the whole measured series including replay, export and deferred garbage
+collection. If memory is tight, omit `--defer-gc`. To time direct HiGHS
+on the translated model, replace `--backend screened` with
+`--backend highs --presolve off` and choose new output names.

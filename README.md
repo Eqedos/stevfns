@@ -1,5 +1,8 @@
 # STEVFNs
 
+**Running a GMPA case?** [Start with the GMPA walkthrough](GMPA.md)
+for setup, CSV exports and comparison with the original model.
+
 Build and optimize **Space Time Energy Vector Flow Networks** in Python.
 Describe a process once, choose when it runs, and connect it to resources.
 STEVFNs creates the time-indexed decisions and balances, minimizes expected
