@@ -51,6 +51,7 @@ class Expressions:
         self.cache = {}
         self.limits = []
         self.peaks = 0
+        self.components = 0
         self.names = {"peak"}  # Reserved for the dispatch envelope.
 
     def variable(self, var):
@@ -81,6 +82,7 @@ class Expressions:
                 st.State(f"{name}[{i}]", float(low[i]), float(high[i])) for i in range(var.size)
             ]
         self.decisions[var.id] = Decision(var, self.process, states)
+        self.components += len(states)
         return np.array(states, dtype=object) if var.ndim else states[0]
 
     def convert(self, expr):
@@ -225,13 +227,20 @@ class Case:
                 connections[port] = resource
                 ports = outputs if output else inputs
                 ports[port] = st.Arrow(_sum(flows), delay=time if output else -time)
-            network.add(
-                asset.name,
-                st.Process(
-                    asset.name, inputs=inputs, outputs=outputs, cost=cost, limits=rules.limits
-                ),
-                connections=connections,
-            )
+            ports = {"inputs": inputs, "outputs": outputs, "limits": rules.limits}
+            process = st.Process(asset.name, cost=cost, **ports)
+            if len(process.states) < rules.components + rules.peaks:
+                # An index or a zero matrix column can leave a vector component
+                # unused. Keep its domain and export slot without changing cost.
+                unused = (
+                    state
+                    for decision in decisions.values()
+                    if decision.process == asset.name
+                    for state in decision.states
+                    if state.name not in process.states
+                )
+                process = st.Process(asset.name, cost=cost + 0 * _sum(unused), **ports)
+            network.add(asset.name, process, connections=connections)
         return network, list(decisions.values())
 
     def audit(self, result: st.Result, decisions: list[Decision]) -> tuple[float, float]:
@@ -256,7 +265,10 @@ class Case:
         for key, terms in residuals.items():
             residual = math.fsum(terms)
             worst = max(worst, residual if self.balances[key] else abs(residual))
-        cost = math.fsum(float(asset.cost.value) for asset in self.assets)
+        cost = math.fsum(
+            float(a.cost.value if isinstance(a.cost, cp.Expression) else a.cost)
+            for a in self.assets
+        )
         gap = abs(cost - result.objective)
         if not (worst < 1e-6 and gap < 1e-6):
             raise ValueError(f"Source violation {worst}, objective difference {gap}")

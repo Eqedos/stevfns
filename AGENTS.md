@@ -23,7 +23,9 @@
   For real cases match the source revision, case, scenario and sampling
   horizon. Scale the 25-year samples in 600-step blocks in memory, preserving
   trade periods and delays. Replay the solution against its original assets
-  and distinguish fresh solves from updates.
+  and distinguish fresh solves from updates. Preserve each source variable's
+  shape and bounds, including unused components. Check source domains without
+  projecting the returned values before replay.
 
 ## Model conventions
 

@@ -151,6 +151,27 @@ def check_piecewise_costs() -> None:
             network.optimize(backend=st.ScreenedHighsBackend())
 
 
+def check_partially_used_decisions() -> None:
+    # The middle component never enters a rule, yet has a nonzero lower bound.
+    x = cp.Variable(3, bounds=[np.array([0, 2, -1]), np.array([3, 4, -1])], name="orders")
+    case = Case(
+        [
+            Asset("supply", x[0], [Endpoint("goods", 0, True, x[0] + x[2])]),
+            Asset("demand", 0, [Endpoint("goods", 0, False, 1)]),
+        ],
+        {("goods", 0): False},
+        lambda name: None,
+    )
+    network, decisions = case.network()
+    result = network.optimize(backend=st.SciPyBackend())
+    assert len(result.states) == 3
+    assert max(case.audit(result, decisions)) < 1e-6
+    assert result.objective == 2
+    assert x.value[0] == 2
+    assert 2 <= x.value[1] <= 4
+    assert x.value[2] == -1
+
+
 def check_sampling(folder: Path) -> None:
     csv = folder / "Network_Structure.csv"
     original = (
@@ -373,6 +394,7 @@ def run() -> None:
     check_distributions()
     check_decision_domains()
     check_piecewise_costs()
+    check_partially_used_decisions()
     check_collection()
     check_series()
     backends = [st.SciPyBackend(), st.CVXPYBackend()]
