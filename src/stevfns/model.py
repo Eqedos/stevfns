@@ -106,10 +106,14 @@ def evaluate(rule: Expr, values: Sequence[float]) -> float:
 
 
 def _bind(
-    rule: Expr, key: Key, columns: Mapping[StateKey, int], cache: dict[Parameter, Constant]
+    rule: Expr,
+    key: Key,
+    columns: Mapping[StateKey, int],
+    refs: Sequence[Ref],
+    cache: dict[Parameter, Constant],
 ) -> Expr:
     if isinstance(rule, State):
-        return Ref(columns[(*key, rule.name)])
+        return refs[columns[(*key, rule.name)]]
     if isinstance(rule, Parameter):
         if rule not in cache:
             scenario, _, time = key
@@ -119,13 +123,13 @@ def _bind(
                 raise ValueError(f"Invalid parameter at {key}: {exc}") from exc
         return cache[rule]
     if isinstance(rule, Call):
-        left = _bind(rule.args[0], key, columns, cache)
+        left = _bind(rule.args[0], key, columns, refs, cache)
         if len(rule.args) == 1:
             call = Call(rule.op, (left,))
             if not isinstance(left, Constant):
                 return call
         else:
-            right = _bind(rule.args[1], key, columns, cache)
+            right = _bind(rule.args[1], key, columns, refs, cache)
             call = Call(rule.op, (left, right))
             if not isinstance(left, Constant) or not isinstance(right, Constant):
                 if rule.op == "mul" and left == right:
@@ -162,6 +166,7 @@ class _Plan:
     probabilities: Mapping[str, float]
     variables: tuple[Variable, ...]
     columns: Mapping[StateKey, int]
+    refs: tuple[Ref, ...]
     costs: Mapping[Key, Expr]
     rows: tuple[Row, ...]
     flows: tuple[Flow, ...]
@@ -188,7 +193,7 @@ class _Plan:
             # Only retain a callback cache across rules when a process has
             # multiple dynamic rules. Other occurrences can release it now.
             cache = data.setdefault(key, {}) if key[1] in self.shared_data else {}
-            rule = _bind(binding.rule, key, self.columns, cache)
+            rule = _bind(binding.rule, key, self.columns, self.refs, cache)
             if binding.row is None:
                 if costs is None:
                     costs = dict(self.costs)
@@ -220,20 +225,17 @@ def _prepare(network: Network) -> _Plan:
     graph = network.expand()
     if not graph.process_nodes:
         raise ValueError("Add at least one process before compiling a network")
-    # Inspect each template once. Avoid hashing a full expression tree at
-    # every occurrence. The graph retains its original rule objects.
+    # Process already found these rules during state inference. The graph
+    # retains them, so we can use identity without hashing an expression tree.
     dynamic: set[int] = set()
     shared_data: set[str] = set()
     for name, placement in network.processes.items():
         process = placement.process
-        rules = (process.cost, *process.limits, *(p.arrow.flow for p in process.ports))
-        selected = [
-            id(rule) for rule in rules if any(isinstance(v, Parameter) for v in rule.leaves())
-        ]
-        dynamic.update(selected)
-        if len(selected) > 1:
+        dynamic.update(map(id, process._dynamic))
+        if len(process._dynamic) > 1:
             shared_data.add(name)
     variables: list[Variable] = []
+    refs: list[Ref] = []
     columns: dict[StateKey, int] = {}
     costs: dict[Key, Expr] = {}
     rows: list[Row] = []
@@ -251,6 +253,7 @@ def _prepare(network: Network) -> _Plan:
                     columns[(scenario, *local)] = shared[local]
                     continue
                 index = len(variables)
+                refs.append(Ref(index))
                 if state.shared:
                     shared[local] = index
                 columns[(scenario, *local)] = index
@@ -261,12 +264,12 @@ def _prepare(network: Network) -> _Plan:
                 bindings.append(_Binding(key, process.cost))
                 costs[key] = process.cost
             else:
-                costs[key] = _bind(process.cost, key, columns, {})
+                costs[key] = _bind(process.cost, key, columns, refs, {})
             for limit in process.limits:
                 if id(limit) in dynamic:
                     bindings.append(_Binding(key, limit, len(rows)))
                 else:
-                    limit = _bind(limit, key, columns, {})
+                    limit = _bind(limit, key, columns, refs, {})
                 rows.append(Row(key, "limit", (limit,)))
 
         terms: list[list[Expr]] = [[] for _ in positions]
@@ -277,7 +280,7 @@ def _prepare(network: Network) -> _Plan:
             if id(rule) in dynamic:
                 bindings.append(_Binding(key, rule, len(rows) + i, len(terms[i]), len(flows)))
             else:
-                rule = _bind(rule, key, columns, {})
+                rule = _bind(rule, key, columns, refs, {})
             flows.append(Flow(scenario, edge, rule))
             terms[i].append(_signed(edge, rule))
         for (resource, circle), values in zip(graph.resource_nodes.items(), terms, strict=True):
@@ -288,6 +291,7 @@ def _prepare(network: Network) -> _Plan:
         network.scenarios,
         tuple(variables),
         MappingProxyType(columns),
+        tuple(refs),
         MappingProxyType(costs),
         tuple(rows),
         tuple(flows),
