@@ -9,7 +9,7 @@ import os
 import platform
 import subprocess
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -267,7 +267,9 @@ def main() -> None:
     if args.backend in ("highs", "screened"):
         packages.update(highs_packages())
     if args.backend == "screened":
-        packages["pymetis"] = version("pymetis")
+        # PyMetis is optional on platforms with native sparse ordering.
+        with suppress(PackageNotFoundError):
+            packages["pymetis"] = version("pymetis")
     if args.factorization == "pardiso":
         try:
             packages.update({key: version(key) for key in ("mkl", "pydiso")})

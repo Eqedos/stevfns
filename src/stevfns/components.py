@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import Literal, TypeAlias
 
-from .expressions import Expr, Scalar, State, Time, _label, expression
+from .expressions import Expr, Parameter, Scalar, State, Time, _label, expression
 
 Delay: TypeAlias = int | timedelta
 Balance: TypeAlias = Literal["conserve", "curtail"]
@@ -49,7 +49,7 @@ def schedule(start: Time, period: Delay, count: int) -> tuple[Time, ...]:
 
 
 def _check_delay(delay: Delay) -> None:
-    if isinstance(delay, bool) or not isinstance(delay, int | timedelta):
+    if isinstance(delay, bool) or not isinstance(delay, (int, timedelta)):
         raise TypeError("An arrow delay must be an integer or timedelta")
 
 
@@ -117,6 +117,7 @@ class Process:
     cost: Expr
     limits: tuple[Expr, ...]
     states: Mapping[str, State]
+    _dynamic: tuple[Expr, ...] = field(init=False, repr=False, compare=False)
 
     def __init__(
         self,
@@ -132,10 +133,20 @@ class Process:
         rules = tuple(expression(limit) for limit in limits)
         cost_rule = expression(cost)
         states: dict[str, State] = {}
+        dynamic: list[Expr] = []
         for rule in (cost_rule, *rules, *(p.arrow.flow for p in ports)):
+            has_parameter = False
             for leaf in rule.leaves():
-                if isinstance(leaf, State) and states.setdefault(leaf.name, leaf) != leaf:
-                    raise ValueError(f"Conflicting definitions of state {leaf.name!r}")
+                if isinstance(leaf, State):
+                    if states.setdefault(leaf.name, leaf) != leaf:
+                        raise ValueError(f"Conflicting definitions of state {leaf.name!r}")
+                elif isinstance(leaf, Parameter):
+                    has_parameter = True
+            # Count each use, even when two ports share the same rule. They
+            # need one callback cache for the occurrence on each compile.
+            if has_parameter:
+                dynamic.append(rule)
+        object.__setattr__(self, "_dynamic", tuple(dynamic))
         object.__setattr__(self, "kind", kind)
         object.__setattr__(self, "ports", ports)
         object.__setattr__(self, "cost", cost_rule)

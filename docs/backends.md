@@ -129,6 +129,13 @@ failed (`fallback`), or an existing LP was reoptimized (`updated`).
 times on your cases, since estimating a solution can cost more than a
 direct solve and a fallback pays for both.
 
+The screened and PARDISO extras use PyMetis for sparse ordering where
+installed. The Windows extras omit it because the [locked PyMetis release](https://pypi.org/project/pymetis/2025.2.2/#files)
+has no Windows wheel. Without PyMetis, SuperLU computes a minimum-degree
+order and PARDISO uses its own nested dissection. These permutations affect
+only the interior estimate. The returned decisions and prices keep the
+original model order.
+
 ### Optional parallel CPU factorization
 
 The default factorization uses SciPy's SuperLU. On x86-64 Linux or Windows

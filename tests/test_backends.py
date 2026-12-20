@@ -80,6 +80,15 @@ def test_infeasible_and_unbounded(backend):
         n.optimize(backend=backend)
 
 
+def test_fixed_boundary_is_checked_alongside_cancelling_terms(backend):
+    n = st.Network()
+    x = st.State("dispatch")
+    n.add_process("plant", cost=x, outputs={"power": x - x})
+    n.add_process("load", inputs={"power": st.Arrow(1e-8, -1)})
+    with pytest.raises(st.OptimizationError, match=r"Fixed conserve.*power.*1"):
+        n.optimize(backend=backend)
+
+
 def test_sparse_backend_rejects_nonlinear_terms():
     n = st.Network()
     n.add_process("test", cost=st.State("x") * st.State("y"))

@@ -14,7 +14,6 @@ from stevfns.solution import (
     OptimizationError,
     Solution,
     UnsupportedModelError,
-    check_fixed_row,
     check_fixed_rows,
 )
 
@@ -75,8 +74,6 @@ class _Session:
             if row.kind != old.rows[i].kind:
                 return False
             coefficients, rhs = row_data(row)
-            if not coefficients:
-                check_fixed_row(row)
             start, end = matrix.indptr[i], matrix.indptr[i + 1]
             if end - start != len(coefficients) or any(
                 coefficients.get(matrix.indices[j]) != matrix.data[j] for j in range(start, end)
@@ -156,7 +153,6 @@ class HighsBackend:
     def _run(self, model: Model, session: _Session | None) -> tuple[Solution, _Session]:
         reused = session is not None and session.update(model)
         if not reused or session is None:
-            check_fixed_rows(model)
             session = _Session(model, self._options)
         return self._solve_session(session, reused), session
 

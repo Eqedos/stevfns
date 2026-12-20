@@ -38,6 +38,30 @@ def test_parameter_evaluated_once_per_occurrence_and_scenario():
     assert [evaluate(flow.rule, []) for flow in model.flows] == [2, 4, 2, 4]
 
 
+def test_repeated_rule_shares_data_only_within_one_occurrence():
+    seen = []
+
+    def read(time, scenario):
+        seen.append((time, scenario))
+        return len(seen)
+
+    x = st.State("dispatch")
+    flow = x + st.Parameter(read)
+    plant = st.Process("plant", cost=x, outputs={"power": flow, "heat": flow})
+    network = st.Network([0, 1], scenarios={"low": 0.5, "high": 0.5})
+    network.add("a", plant)
+    network.add("b", plant)
+    assert not seen
+    first = network.compile()
+    second = network.compile()
+    assert seen == [(t, s) for s in ("low", "high") for t in (0, 1, 0, 1)] * 2
+    values = [10 * i for i in range(8)]
+    for model, start in ((first, 1), (second, 9)):
+        expected = [x + reading for reading, x in enumerate(values, start) for _ in range(2)]
+        assert [evaluate(f.rule, values) for f in model.flows] == expected
+        assert model.objective(values) == sum(values) / 2
+
+
 def test_resource_rows_use_resource_time_and_out_minus_in():
     n = st.Network()
     n.add_resource("stock", balance="curtail")

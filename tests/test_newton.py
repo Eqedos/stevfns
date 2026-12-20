@@ -1,5 +1,6 @@
 """The reduced system must solve the full LP's regularized Newton equations."""
 
+import sys
 from importlib.util import find_spec
 from unittest.mock import patch
 
@@ -63,9 +64,13 @@ def test_unpaired_columns_and_equality_rows(unrestricted, factorization):
     check_directions(a, np.full(2, unrestricted), np.ones(2, dtype=bool), factorization)
 
 
-@pytest.mark.skipif(find_spec("pymetis") is None, reason="Optional nested dissection")
+@pytest.mark.parametrize("hide_metis", [False, True])
 @pytest.mark.parametrize("factorization", FACTORIZATIONS)
-def test_sparse_ordering_retains_dense_columns_and_structural_zeros(factorization):
+def test_sparse_ordering_retains_dense_columns_and_structural_zeros(
+    factorization, hide_metis, monkeypatch
+):
+    if hide_metis:
+        monkeypatch.setitem(sys.modules, "pymetis", None)
     n = 80
     a = np.block(
         [
@@ -76,6 +81,15 @@ def test_sparse_ordering_retains_dense_columns_and_structural_zeros(factorizatio
     )
     system = check_directions(a, np.zeros(n + 1, bool), np.zeros(3 * n, bool), factorization)
     assert system.size == 2 * n + 1
+    if factorization == "pardiso" and hide_metis:
+        assert system.ordering.pardiso.native_ordering
+
+
+def test_ordering_without_pymetis_preserves_isolated_rows(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pymetis", None)
+    n = 140
+    system = check_directions(np.zeros((n, 2)), np.zeros(2, bool), np.zeros(n, bool), "superlu")
+    np.testing.assert_array_equal(np.sort(system.ordering.order), np.arange(n))
 
 
 def test_interior_estimate_separates_active_and_unused_capacity():
