@@ -134,6 +134,20 @@ class _StandardForm:
         return x
 
 
+def _largest_component(a: csr_matrix) -> int:
+    """Count columns in the largest connected part of the row-column graph."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    m, n = a.shape
+    # Vertices 0..n-1 are columns, followed by the rows. One direction
+    # suffices for undirected connectivity. Never form the product AᵀA.
+    indptr = np.pad(a.indptr, (n, 0))
+    graph = csr_matrix((a.data, a.indices, indptr), shape=(n + m, n + m))
+    _, labels = connected_components(graph, directed=False)
+    return int(np.max(np.bincount(labels[:n]), initial=0))
+
+
 class _Trials:
     """Disposable restrictions. An unsuccessful trial says nothing about the full LP."""
 
@@ -319,6 +333,7 @@ class ScreenedHighsBackend(HighsBackend):
             and lp.matrix.nnz <= 12 * len(lp.cost)
             and np.any(lp.bounds[:, 0] != lp.bounds[:, 1])
             and (lp.inequalities or np.isfinite(lp.bounds).any())
+            and (self._min_columns == 0 or _largest_component(lp.matrix) >= self._min_columns)
         )
 
     def _solve_session(self, session: _Session, reused: bool) -> Solution:

@@ -224,3 +224,24 @@ def test_fixed_only_is_solved_directly_and_bounded_infeasibility_is_preserved():
     with pytest.raises(st.OptimizationError, match="infeasible"):
         net.optimize(backend=backend)
     assert backend._session is None
+
+
+def test_disconnected_small_problems_do_not_trigger_an_expensive_estimate():
+    net = st.Network(snapshots=range(12))
+    x = st.State("x", upper=5)
+    net.add_process("supplier", outputs={"order": x}, cost=x)
+    net.add_process("customer", inputs={"order": 3})
+    backend = st.ScreenedHighsBackend(min_columns=10)
+    with patch("stevfns.backends.screened.estimate", side_effect=AssertionError):
+        assert net.optimize(backend=backend).objective == pytest.approx(36)
+    assert backend.last_run.method == "direct"
+    # Inventory carryover connects all twelve orders into one component.
+    net.add_process(
+        "carry",
+        inputs={"order": x},
+        outputs={"order": st.Arrow(x, delay=1)},
+        cost=x,
+        times=range(11),
+    )
+    assert net.optimize(backend=backend).objective == pytest.approx(36)
+    assert backend.last_run.method == "screened"
