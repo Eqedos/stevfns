@@ -13,7 +13,7 @@ from stevfns.solution import Solution, UnsupportedModelError
 
 from ._interior import Estimate, estimate
 from ._linear import LinearProgram
-from ._newton import Indices, Mask, Vector
+from ._newton import Factorization, Indices, Mask, Vector
 from ._piecewise import linearize, project
 from .highs import HighsBackend, _Session
 
@@ -52,6 +52,7 @@ class ScreeningStats:
     certificate: Certificate | None
     auxiliary_columns: int = 0
     auxiliary_rows: int = 0
+    certified_estimate_prices: bool = False
 
 
 def _certificate(lp: LinearProgram, x: Vector, w: Vector) -> Certificate:
@@ -161,6 +162,7 @@ class _Trials:
         self.columns = 0
         self.remaining = max(2000, len(self.lp.cost))
         self.basis: Any = None
+        self.deferred: tuple[LinearProgram, Vector] | None = None
 
     def _minimize(
         self, a: csr_matrix, c: Vector, lower: Vector, b: Vector, equality: Mask
@@ -231,12 +233,43 @@ class _Trials:
         if self.original.setBasis(basis) != self.hs.HighsStatus.kOk:
             self.original.setBasis()
 
+    def price(
+        self, lp: LinearProgram, form: _StandardForm, x: Vector
+    ) -> tuple[Vector, Certificate] | None:
+        """Solve the restricted dual and transfer its basis after certification."""
+        a, b, c = form.a, form.b, form.c
+        original = form.recover(x)
+        slack = b - a @ x
+        for margin in (1e-5, 1e-3):
+            active = form.equality | (slack <= 10 * margin)
+            tight = form.free | (x > margin)
+            prices = self._minimize(
+                -a[active].T.tocsr(),
+                b[active],
+                np.where(form.equality[active], -np.inf, 0.0),
+                c,
+                tight,
+            )
+            if prices is None:
+                continue
+            w = np.zeros_like(b)
+            w[active] = prices
+            w = w[: len(lp.rhs)]
+            check = _certificate(lp, original, w)
+            if check.valid:
+                self._seed_update(form, active)
+                return w, check
+        return None
+
     def solve(self, form: _StandardForm, hint: Estimate) -> tuple[Solution, Certificate] | None:
         a, b, c = form.a, form.b, form.c
         lower = np.where(form.free, -np.inf, 0.0)
         # Widen the restricted feasible region on retries. These guesses never
         # change the original LP or its native fallback session.
-        for threshold in (1e-5, 1e-6, 1e-7):
+        # With tighter estimates even a nonbinding slack can have a tiny
+        # ratio when both it and its price approach zero. Allow a wider retry.
+        thresholds = (1e-5, 1e-7, 1e-10) if hint.prices is not None else (1e-5, 1e-6, 1e-7)
+        for threshold in thresholds:
             keep = form.free | (hint.variables > threshold)
             binding = form.equality | (hint.slacks < threshold)
             self.columns = int(keep.sum())
@@ -245,31 +278,28 @@ class _Trials:
                 continue
             x = np.zeros_like(c)
             x[keep] = values
-            # Restrict the dual independently. The prices returned by the
-            # primal restriction need not price the omitted columns correctly.
-            slack = b - a @ x
-            for margin in (1e-5, 1e-3):
-                active = form.equality | (slack <= 10 * margin)
-                tight = form.free | (x > margin)
-                prices = self._minimize(
-                    -a[active].T.tocsr(),
-                    b[active],
-                    np.where(form.equality[active], -np.inf, 0.0),
-                    c,
-                    tight,
-                )
-                if prices is None:
-                    continue
-                w = np.zeros_like(b)
-                w[active] = prices
-                original = form.recover(x)
-                w = w[: len(self.lp.rhs)]
+            original = form.recover(x)
+            # A full LP price vector can already certify this HiGHS optimum.
+            # Discard cap prices and test it in the original units, including
+            # reduced costs on every omitted column and every free variable.
+            if hint.prices is not None:
+                w = hint.prices[: len(self.lp.rhs)]
                 check = _certificate(self.lp, original, w)
-                if check.valid:
-                    self._seed_update(form, active)
+                if check.valid and check.dual <= 1e-9:
+                    # An optimal restricted primal basis can still be dual
+                    # infeasible on the full LP. Prepare a dual basis only if
+                    # the caller reuses this LP. Updates mutate rhs in place.
+                    self.deferred = (replace(self.lp, rhs=self.lp.rhs.copy()), x)
                     return Solution(
                         tuple(original.tolist()), "highs-screened", tuple(w.tolist())
                     ), check
+            # The primal restriction's own prices may misprice omitted columns.
+            priced = self.price(self.lp, form, x)
+            if priced is not None:
+                w, check = priced
+                return Solution(
+                    tuple(original.tolist()), "highs-screened", tuple(w.tolist())
+                ), check
         return None
 
 
@@ -279,14 +309,25 @@ class ScreenedHighsBackend(HighsBackend):
     Install stevfns[screened]. The screen targets large continuous planning
     LPs with arbitrary variable bounds. Smaller and dense LPs go directly
     to HiGHS. A failed estimate or certificate also falls back to the
-    unmodified LP. Convex piecewise linear costs and inequalities involving
+    unmodified LP. For parallel CPU estimates, install stevfns[pardiso]
+    and set factorization="pardiso". The default uses SciPy's SuperLU.
+
+    Convex piecewise linear costs and inequalities involving
     maximum or absolute value can use an exact LP reformulation. Equality
     balances must be affine. Integer decisions are never relaxed.
     """
 
-    def __init__(self, *, min_columns: int = 25_000, log_file: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        min_columns: int = 25_000,
+        log_file: str | None = None,
+        factorization: Factorization = "superlu",
+    ) -> None:
         if min_columns < 0:
             raise ValueError("min_columns must be nonnegative")
+        if factorization not in ("superlu", "pardiso"):
+            raise ValueError("factorization must be 'superlu' or 'pardiso'")
         options: dict[str, Any] = {
             "solver": "simplex",
             "primal_feasibility_tolerance": 1e-9,
@@ -297,6 +338,8 @@ class ScreenedHighsBackend(HighsBackend):
             options.update(output_flag=True, log_to_console=False, log_file=log_file)
         super().__init__(**options)
         self._min_columns = min_columns
+        self._factorization = factorization
+        self._deferred: tuple[LinearProgram, Vector] | None = None
         self._lifted_for: tuple[Variable, ...] | None = None
         self.last_run: ScreeningStats | None = None
 
@@ -342,13 +385,26 @@ class ScreenedHighsBackend(HighsBackend):
         timing = 0.0
         eligible = not reused and self._eligible(session.lp)
         trials = _Trials(session, self._options)
+        deferred, self._deferred = self._deferred, None
+        if reused and deferred is not None:
+            # Only the basis may cross the update. Reoptimize the full new LP
+            # below, even when the previous solution still appears feasible.
+            prior, x = deferred
+            trials.price(prior, _StandardForm(prior), x)
         if eligible:
             start = perf_counter()
             try:
                 with np.errstate(over="raise", invalid="raise", divide="raise"):
                     form = _StandardForm(session.lp)
                     if not (form.free.all() and form.equality.all()):
-                        hint = estimate(form.a, form.b, form.c, form.free, form.equality)
+                        hint = estimate(
+                            form.a,
+                            form.b,
+                            form.c,
+                            form.free,
+                            form.equality,
+                            self._factorization,
+                        )
             except (FloatingPointError, RuntimeError):
                 # No estimate is required for the original LP.
                 hint = None
@@ -358,6 +414,7 @@ class ScreenedHighsBackend(HighsBackend):
 
         if attempt is not None:
             solution, certificate = attempt
+            self._deferred = trials.deferred
             method = "screened"
         else:
             start = session.h.getRunTime()
@@ -375,5 +432,6 @@ class ScreenedHighsBackend(HighsBackend):
             timing,
             trials.elapsed,
             certificate,
+            certified_estimate_prices=trials.deferred is not None,
         )
         return solution

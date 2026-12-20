@@ -41,6 +41,14 @@ jobs:
           uv run --locked --group gpu python experiments/gpu/check.py
           uv run --locked --extra screened pytest
           uv run --locked --extra screened python experiments/gmpa/check.py
+      - name: Compare CPU factorizations
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        env:
+          MKL_NUM_THREADS: "2"
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          uv run --locked --extra pardiso pytest tests/test_newton.py tests/test_screened.py
+          uv run --locked --extra pardiso python experiments/gmpa/check.py
       - name: Build and test installed wheel
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
         run: |
