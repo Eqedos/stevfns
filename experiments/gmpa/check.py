@@ -6,6 +6,7 @@ import json
 import math
 from importlib.metadata import PackageNotFoundError
 from importlib.util import find_spec
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -126,13 +127,16 @@ def check_series() -> None:
         sample.select(scenario)
         return sample
 
-    for fresh in (True, False):
+    backends = ["scipy"]
+    if find_spec("highspy"):
+        backends.extend(["highs", "screened"])
+    for fresh, backend in product((True, False), backends):
         args = argparse.Namespace(
             case="sample_autarky",
             repository=Path(),
             timesteps=1200,
             scenarios=["7", "4"],
-            backend="highs" if find_spec("highspy") else "scipy",
+            backend=backend,
             presolve="off",
             solver="choose",
             options={},
@@ -142,8 +146,13 @@ def check_series() -> None:
             rows = measure(args, {"7": 36.0, "4": 54.0})
         assert loader.call_count == 1 + int(fresh)
         assert [row["fresh"] for row in rows] == [True, fresh]
-        if args.backend == "highs":
+        if backend != "scipy":
             assert all(0 <= row["highs_s"] <= row["optimize_s"] for row in rows)
+        if backend == "screened":
+            assert [row["screening"]["method"] for row in rows] == [
+                "direct",
+                "direct" if fresh else "updated",
+            ]
 
 
 def check_collection() -> None:
@@ -188,11 +197,14 @@ def run() -> None:
     check_series()
     backends = [st.SciPyBackend(), st.CVXPYBackend()]
     if find_spec("highspy"):
-        backends.append(TimedHighs())
+        backends.extend([TimedHighs(), st.ScreenedHighsBackend(min_columns=0)])
     for backend in backends:
         case = fixture()
         network, decisions = case.network()
         first = network.optimize(backend=backend)
+        if isinstance(backend, st.ScreenedHighsBackend):
+            assert backend.last_run.method == "screened"
+            assert backend.last_run.certificate.valid
         assert math.isclose(first.objective, 36, abs_tol=1e-6)
         assert max(case.audit(first, decisions)) < 1e-6
         assert first.balances.xs("EL", level="resource").index.tolist() == [

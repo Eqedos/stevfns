@@ -156,6 +156,20 @@ For a solver comparison, use `--backend highs --solver ipm` or
 solver available. HiPO requires matching extras. Keep upstream HiGHS and
 TZ-HiGHS in separate environments. Both supply the same `highspy` module.
 
+For the experimental CPU solver, use a separate output file.
+
+```sh
+uv run --locked --extra screened python experiments/gmpa/benchmark.py "$source_dir" sample_collab_4 2C --timesteps 2400 --backend screened --defer-gc --repeat 1 --reference "$report/four-2400-source.json" --output "$report/four-2400-screened.json"
+```
+
+The `screening` record distinguishes a certified restricted solve
+(`screened`), an ineligible problem solved directly (`direct`), a full
+solve after an unsuccessful attempt (`fallback`) and a new solve using the
+previous LP (`updated`). The backend sets both native feasibility tolerances
+to 1e-9. Use `optimize_s` to include the interior estimate, all HiGHS calls
+and the full optimality check. The `highs_s` field counts only time spent
+inside HiGHS, including unsuccessful trials.
+
 The audit sends the decisions back through the original expressions,
 including each maximum before reformulation. Source balances and costs
 must agree to an absolute tolerance of 1e-6. Providing `--reference`

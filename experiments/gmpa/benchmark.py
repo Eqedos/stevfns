@@ -9,6 +9,7 @@ import platform
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import asdict
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from statistics import median
@@ -92,11 +93,13 @@ def measure(args: argparse.Namespace, targets: dict[str, float]) -> list[dict[st
         fresh = case is None or args.fresh
         start = perf_counter()
         if fresh:
-            backend = (
-                TimedHighs(presolve=args.presolve, solver=args.solver, **args.options)
-                if args.backend == "highs"
-                else st.SciPyBackend()
-            )
+            backend: st.Backend
+            if args.backend == "screened":
+                backend = st.ScreenedHighsBackend(log_file=args.options.get("log_file"))
+            elif args.backend == "highs":
+                backend = TimedHighs(presolve=args.presolve, solver=args.solver, **args.options)
+            else:
+                backend = st.SciPyBackend()
             case = load_case(args.repository, args.case, scenario, timesteps=args.timesteps)
             read = perf_counter()
             network, decisions = case.network()
@@ -133,6 +136,9 @@ def measure(args: argparse.Namespace, targets: dict[str, float]) -> list[dict[st
             "total_s": end - start,
             "audit_s": audited - end,
         }
+        if isinstance(backend, st.ScreenedHighsBackend) and backend.last_run is not None:
+            data["screening"] = asdict(backend.last_run)
+            data["highs_s"] = backend.last_run.highs_s
         records.append(data)
         print(
             f"{scenario:4s} {objective:.9f}    {data['total_s']:.4f}s total"
@@ -149,7 +155,7 @@ def main() -> None:
     parser.add_argument("case", choices=CASES)
     parser.add_argument("scenarios", nargs="+")
     parser.add_argument("--timesteps", type=int, default=BASE_TIMESTEPS)
-    parser.add_argument("--backend", choices=("scipy", "highs"), default="scipy")
+    parser.add_argument("--backend", choices=("scipy", "highs", "screened"), default="scipy")
     parser.add_argument("--presolve", choices=("choose", "off", "on"), default="choose")
     parser.add_argument("--solver-log", type=Path, help="New file for HiGHS iteration logs")
     parser.add_argument(
@@ -168,13 +174,12 @@ def main() -> None:
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("Expected at least one run")
-    if args.backend != "highs" and (
-        args.presolve != "choose"
-        or args.solver != "choose"
-        or args.solver_log
-        or args.tight_primal
-    ):
-        parser.error("Native solver options require --backend highs")
+    if args.backend != "highs" and (args.presolve != "choose" or args.solver != "choose"):
+        parser.error("Specifying a native algorithm or presolve requires --backend highs")
+    if args.backend == "scipy" and (args.solver_log or args.tight_primal):
+        parser.error("Native solver options require --backend highs or screened")
+    if args.backend == "screened":
+        args.tight_primal = True
     if args.output.exists():
         parser.error("Use a new report file")
     source = revision(args.repository)
@@ -188,8 +193,10 @@ def main() -> None:
 
     source_network(args.repository)  # Exclude imports on both sides of the comparison.
     packages = {key: version(key) for key in ("scipy", "numpy", "pandas", "cvxpy")}
-    if args.backend == "highs":
+    if args.backend in ("highs", "screened"):
         packages.update(highs_packages())
+    if args.backend == "screened":
+        packages["pymetis"] = version("pymetis")
     report = {
         "revision": revision(Path(__file__).parent),
         "source_revision": source,

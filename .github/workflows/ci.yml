@@ -39,7 +39,8 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
         run: |
           uv run --locked --group gpu python experiments/gpu/check.py
-          uv run --locked python experiments/gmpa/check.py
+          uv run --locked --extra screened pytest
+          uv run --locked --extra screened python experiments/gmpa/check.py
       - name: Build and test installed wheel
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
         run: |
