@@ -19,7 +19,7 @@ from typing import Any
 import cvxpy as cp
 import numpy as np
 import pandas as pd
-from samples import BASE_TIMESTEPS, CASES, read_structure
+from samples import TABLES, case_folder, read_structure, scenario_folder
 
 import stevfns as st
 
@@ -245,12 +245,12 @@ def source_network(repository: Path) -> ModuleType:
 
 
 def load_case(
-    repository: Path, case: str, scenario: str, *, timesteps: int = BASE_TIMESTEPS
+    repository: Path, case: str, scenario: str, *, timesteps: int | None = None
 ) -> Case:
     """Use a trusted checkout's own CSV loaders and technology definitions."""
-    if case not in CASES:
-        raise ValueError(f"Unknown GMPA sample {case}")
     root = repository.resolve()
+    folder = case_folder(root, case)
+    params = scenario_folder(folder, scenario)
     source = source_network(root)
 
     class Node:
@@ -272,16 +272,6 @@ def load_case(
                 self.nodes[key] = Node()
             return self.nodes[key]
 
-    folder = root / "data/case_study" / case
-
-    def parameters(name):
-        if name not in ("1.5C", "2C", "2.5C", "3C"):
-            raise ValueError(f"Unknown emissions scenario {name}")
-        if case == "sample_autarky" and name in ("1.5C", "3C") and not (folder / name).exists():
-            return folder / "2C"
-        return folder / name
-
-    params = parameters(scenario)
     df = read_structure(folder, timesteps)
     registry = Registry()
     registry.nodes = {}
@@ -297,9 +287,8 @@ def load_case(
     registry.system_structure_properties["simulated_timesteps"] = max(times) - min(times) + 1
     registry.scenario_name = scenario
     # Match the source input order but propagate any missing asset parameters.
-    names = ("Location_Parameters.csv", "Asset_Parameters.csv", "System_Parameters.csv")
-    fingerprint = [(params / file).read_bytes() for file in names]
-    location, selection, system = (pd.read_csv(params / file) for file in names)
+    fingerprint = [(params / file).read_bytes() for file in TABLES]
+    location, selection, system = (pd.read_csv(params / file) for file in TABLES)
     if not selection.iloc[:, :4].equals(registry.system_structure_df) or not np.array_equal(
         selection["Asset_Number"], np.arange(len(df))
     ):
@@ -312,8 +301,8 @@ def load_case(
     def select(name):
         # Within the samples the scenario name affects only the budget
         # reader. Never reuse a network over changed technology inputs.
-        new = parameters(name)
-        if not budgets or [(new / file).read_bytes() for file in names] != fingerprint:
+        new = scenario_folder(folder, name)
+        if not budgets or [(new / file).read_bytes() for file in TABLES] != fingerprint:
             raise ValueError("Scenario inputs differ. Build a fresh network.")
         registry.scenario_name = name
         for i in budgets:

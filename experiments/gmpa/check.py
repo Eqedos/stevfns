@@ -16,7 +16,15 @@ import numpy as np
 import pandas as pd
 from adapter import Asset, Case, Endpoint, Expressions
 from benchmark import TimedHighs, defer_collection, highs_packages, measure, reference_targets
-from samples import CASES, highs_options, read_structure
+from samples import (
+    TABLES,
+    case_folder,
+    highs_options,
+    input_manifest,
+    read_structure,
+    scenario_folder,
+    span,
+)
 
 import stevfns as st
 
@@ -53,9 +61,6 @@ def fixture() -> Case:
 
 
 def check_sampling(folder: Path) -> None:
-    assert {"sample_collab", "sample_collab_2", "sample_collab_4", "sample_autarky"} == set(
-        CASES
-    )
     csv = folder / "Network_Structure.csv"
     original = (
         "Asset_Class,Start_Time,End_Time,Period,Transport_Time\n"
@@ -75,10 +80,13 @@ def check_sampling(folder: Path) -> None:
         csv.write_text(original.replace("0,600", change, 1))
         with np.testing.assert_raises(ValueError):
             read_structure(folder, 2400)
+        native = read_structure(folder, None)
+        pd.testing.assert_frame_equal(native, pd.read_csv(csv))
+        assert span(native) == (1200 if change == "0,1200" else 600)
 
     path = folder / "reference.json"
     args = argparse.Namespace(
-        case="sample_collab_4", reference=path, timesteps=600, scenarios=["2C"]
+        case="sample_collab_4", reference=path, horizon=600, scenarios=["2C"]
     )
     ref = {
         "case": args.case,
@@ -87,7 +95,7 @@ def check_sampling(folder: Path) -> None:
     }
     path.write_text(json.dumps(ref))
     assert reference_targets(args, "source") == {"2C": 42.0}
-    args.timesteps = 2400
+    args.horizon = 2400
     with np.testing.assert_raises(ValueError):
         reference_targets(args, "source")
     path.write_text(json.dumps({**ref, "timesteps": 2400}))
@@ -97,6 +105,49 @@ def check_sampling(folder: Path) -> None:
     args.case = "sample_collab_2"
     with np.testing.assert_raises(ValueError):
         reference_targets(args, "source")
+
+
+def check_custom_case(root: Path) -> None:
+    case = root / "data/case_study/supply plan"
+    params = case / "low demand"
+    params.mkdir(parents=True)
+    with np.testing.assert_raises(ValueError):
+        case_folder(root, case.name)
+    (case / "Network_Structure.csv").write_text("Start_Time,End_Time\n0,600\n")
+    assert case_folder(root, case.name) == case
+    with np.testing.assert_raises(ValueError):
+        scenario_folder(case, params.name)
+    for name in TABLES:
+        (params / name).write_text(name)
+    assert scenario_folder(case, params.name) == params
+    for unsafe in ("", "..", ".", "../supply plan", str(case), "a/b", "a\\b"):
+        with np.testing.assert_raises(ValueError):
+            case_folder(root, unsafe)
+        with np.testing.assert_raises(ValueError):
+            scenario_folder(case, unsafe)
+
+    ref = root / "custom.json"
+    args = argparse.Namespace(
+        case=case.name, reference=ref, horizon=600, scenarios=[params.name]
+    )
+    manifest = input_manifest(case, args.scenarios)
+    ref.write_text(
+        json.dumps(
+            {
+                "commit": "abc",
+                "case": case.name,
+                "timesteps": 600,
+                "case_files": manifest,
+                "scenarios": [
+                    {"scenario": params.name, "status": "optimal", "objective_BUSD": 1.0}
+                ],
+            }
+        )
+    )
+    assert reference_targets(args, "abc", manifest) == {params.name: 1.0}
+    (params / TABLES[0]).write_text("different")
+    with np.testing.assert_raises(ValueError):
+        reference_targets(args, "abc", input_manifest(case, args.scenarios))
 
 
 def check_logging(folder: Path) -> None:
@@ -191,6 +242,7 @@ def run() -> None:
         raise RuntimeError("Run with assertions enabled")
     with TemporaryDirectory() as folder:
         check_sampling(Path(folder))
+        check_custom_case(Path(folder))
         check_logging(Path(folder))
     check_distributions()
     check_collection()

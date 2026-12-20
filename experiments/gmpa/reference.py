@@ -18,14 +18,22 @@ from time import perf_counter
 
 import cvxpy as cp
 import pandas as pd
-from samples import BASE_TIMESTEPS, CASES, highs_options, read_structure
+from samples import (
+    TABLES,
+    case_folder,
+    highs_options,
+    input_manifest,
+    read_structure,
+    scenario_folder,
+    span,
+)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=CASES)
+    parser.add_argument("case", help="Folder under data/case_study")
     parser.add_argument("scenarios", nargs="+")
-    parser.add_argument("--timesteps", type=int, default=BASE_TIMESTEPS)
+    parser.add_argument("--timesteps", type=int, help="Resample a 600-step case")
     parser.add_argument("--solver-log", type=Path, help="New file for HiGHS iteration logs")
     parser.add_argument(
         "--tight-primal", action="store_true", help="Set HiGHS primal tolerance to 1e-9"
@@ -36,15 +44,17 @@ def main() -> None:
         parser.error("Use a new output path")
     options = highs_options(args.solver_log, args.output, tight_primal=args.tight_primal)
     root = Path.cwd()
-    path = root / "data/case_study" / args.case
-    if not path.is_dir():
-        parser.error("Run this command from the trusted GMPA checkout")
+    try:
+        path = case_folder(root, args.case)
+        manifest = input_manifest(path, args.scenarios)
+    except ValueError as exc:
+        parser.error(str(exc))
     sys.path.insert(0, str(root))
     source = import_module("src.network")
     report = {
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "case": args.case,
-        "timesteps": args.timesteps,
+        "case_files": manifest,
         "solver_logging": args.solver_log is not None,
         "primal_feasibility_tolerance": options.get("primal_feasibility_tolerance"),
         "python": platform.python_version(),
@@ -56,6 +66,7 @@ def main() -> None:
     series_start = perf_counter()
     structure = read_structure(path, args.timesteps)
     start = perf_counter()
+    report["timesteps"] = span(structure)
     report["structure_s"] = start - series_start
     network = source.Network_STEVFNs()
     network.build(structure)
@@ -64,13 +75,8 @@ def main() -> None:
     print(f"Built {len(structure)} assets in {report['build_s']:.3f}s", flush=True)
     for index, scenario in enumerate(args.scenarios):
         read_start = perf_counter()
-        params = path / scenario
-        if args.case == "sample_autarky" and scenario in ("1.5C", "3C") and not params.exists():
-            params = path / "2C"
-        tables = [
-            pd.read_csv(params / f"{name}_Parameters.csv")
-            for name in ("Location", "Asset", "System")
-        ]
+        params = scenario_folder(path, scenario)
+        tables = [pd.read_csv(params / name) for name in TABLES]
         network.scenario_name = scenario
         start = perf_counter()
         # The source loader prints and skips failed asset updates. Reject

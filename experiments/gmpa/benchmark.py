@@ -16,7 +16,14 @@ from statistics import median
 from time import perf_counter
 
 from adapter import load_case, source_network
-from samples import BASE_TIMESTEPS, CASES, highs_options
+from samples import (
+    BASE_TIMESTEPS,
+    case_folder,
+    highs_options,
+    input_manifest,
+    read_structure,
+    span,
+)
 
 import stevfns as st
 
@@ -69,15 +76,21 @@ def highs_packages() -> dict[str, str]:
     return packages
 
 
-def reference_targets(args: argparse.Namespace, source: str) -> dict[str, float]:
+def reference_targets(
+    args: argparse.Namespace, source: str, manifest: dict[str, str] | None = None
+) -> dict[str, float]:
     if not args.reference:
         return {}
     ref = json.loads(args.reference.read_text(encoding="utf-8"))
     if ref["commit"] != source or ref["case"] != args.case:
         raise ValueError("Reference revision or case does not match")
     # Earlier reports used only the 600-step sample.
-    if ref.get("timesteps", BASE_TIMESTEPS) != args.timesteps:
+    if ref.get("timesteps", BASE_TIMESTEPS) != args.horizon:
         raise ValueError("Reference timesteps do not match")
+    if "case_files" in ref and (
+        not manifest or not manifest.items() <= ref["case_files"].items()
+    ):
+        raise ValueError("Reference case files do not match")
     targets = {
         s["scenario"]: s["objective_BUSD"] for s in ref["scenarios"] if s["status"] == "optimal"
     }
@@ -152,9 +165,9 @@ def measure(args: argparse.Namespace, targets: dict[str, float]) -> list[dict[st
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repository", type=Path, help="Trusted checkout of stevfns-gmpa")
-    parser.add_argument("case", choices=CASES)
+    parser.add_argument("case", help="Folder under data/case_study")
     parser.add_argument("scenarios", nargs="+")
-    parser.add_argument("--timesteps", type=int, default=BASE_TIMESTEPS)
+    parser.add_argument("--timesteps", type=int, help="Resample a 600-step case")
     parser.add_argument("--backend", choices=("scipy", "highs", "screened"), default="scipy")
     parser.add_argument("--presolve", choices=("choose", "off", "on"), default="choose")
     parser.add_argument("--solver-log", type=Path, help="New file for HiGHS iteration logs")
@@ -187,7 +200,10 @@ def main() -> None:
         args.options = highs_options(
             args.solver_log, args.output, tight_primal=args.tight_primal
         )
-        targets = reference_targets(args, source)
+        folder = case_folder(args.repository, args.case)
+        manifest = input_manifest(folder, args.scenarios)
+        args.horizon = span(read_structure(folder, args.timesteps))
+        targets = reference_targets(args, source, manifest)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -203,7 +219,8 @@ def main() -> None:
         "python": platform.python_version(),
         "packages": packages,
         "case": args.case,
-        "timesteps": args.timesteps,
+        "timesteps": args.horizon,
+        "case_files": manifest,
         "backend": args.backend,
         "presolve": args.presolve if args.backend == "highs" else None,
         "highs_solver": args.solver if args.backend == "highs" else None,

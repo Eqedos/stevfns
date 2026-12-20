@@ -5,6 +5,24 @@ This CPU experiment reads a **trusted local checkout** of
 It executes that checkout's asset definitions and CSV readers. The checkout,
 its data and any output files stay outside the installable package.
 
+## Bring another case
+
+Pass the folder name under `data/case_study/` followed by one or more
+scenario folder names to both scripts. Each case needs
+`Network_Structure.csv`. Each scenario needs `Location_Parameters.csv`,
+`Asset_Parameters.csv` and `System_Parameters.csv`, along with the profiles
+and budget trajectories expected by the source assets. The scripts record
+checksums of the structure and parameter tables so a comparison can detect
+edits to untracked cases at the same git revision. Profile files and the
+source code still need to match across checkouts.
+
+Omit `--timesteps` to keep the source schedule as written. Explicit
+resampling is limited to cases with a common 0 to 600 schedule. Use
+`--fresh` when parameter tables differ between scenarios. The translator
+supports the continuous asset expressions described below. New asset
+rules may require extending the translator. Always run the original
+formulation and pass its report to `--reference` when checking a new case.
+
 ## Run the 25-year samples
 
 The [parameter test revision](https://github.com/MOYA-Analytics/stevfns-gmpa/tree/d0696fcae99acaaf1da9517446a1e0a361718c3b)
@@ -32,8 +50,8 @@ uv run --locked --extra highs python experiments/gmpa/benchmark.py "$source_dir"
 | `sample_collab_2` | Indonesia, Malaysia | 40 | `2C` |
 | `sample_collab_4` | Singapore, Indonesia, Thailand, Vietnam | 187 | `2C` |
 
-Each 600 steps adds a complete 24-hour day in each of 25 years. The default
-is 600. Both scripts replace only the common `End_Time` in memory. The asset
+Each 600 steps adds a complete 24-hour day in each of 25 years. These samples
+specify 600. Both scripts replace only the common `End_Time` in memory. The asset
 definitions still select profiles and set the shipping schedules. Compare
 objectives only within a case, scenario, revision and sample size.
 
@@ -119,8 +137,8 @@ location, conversion losses, stock continuity, equality balances and
 curtailment overrides. It combines parallel ports at the same endpoint.
 For a curtailing resource supplied with capacity minus peak dispatch,
 a local peak state bounds each dispatch from above. Other uses of maxima
-are rejected. The experiment targets the listed samples and the earlier
-`sample_collab` name.
+are rejected. The listed samples and the earlier `sample_collab` are examples
+of this format.
 
 Each series starts from scratch and includes all samples, including the
 first. Further scenarios reuse the network only when their three parameter
