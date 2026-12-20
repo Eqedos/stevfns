@@ -188,6 +188,17 @@ to 1e-9. Use `optimize_s` to include the interior estimate, all HiGHS calls
 and the full optimality check. The `highs_s` field counts only time spent
 inside HiGHS, including unsuccessful trials.
 
+Add `--export "$report/tables"` to the local command to write checked
+`states.csv`, `flows.csv`, `balances.csv` and `costs.csv` files. Choose a new
+directory separate from the JSON report and log. The first scenario in
+the first series goes under `tables/1/1/`, the next under `tables/1/2/`.
+Each CSV has a scenario column. Use `resource_time` in the flow table for
+the actual hour of an arrival or withdrawal. Asset occurrences are placed
+at zero and the dispatch index is part of each state name. These are
+STEVFNs tables, including auxiliary peak states introduced by the importer.
+The JSON records `tables` and `export_s` for each scenario. CSV writing is
+included in `series_wall_s` and excluded from `total_s`.
+
 The audit sends the decisions back through the original expressions,
 including each maximum before reformulation. Source balances and costs
 must agree to an absolute tolerance of 1e-6. Providing `--reference`

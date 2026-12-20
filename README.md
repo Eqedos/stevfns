@@ -141,9 +141,10 @@ The library and its regular test suite run without GPU dependencies.
 
 ## GMPA case studies
 
-The [GMPA experiment](experiments/gmpa/README.md) builds STEVFNs networks
-from the original Indonesia and Indonesia–Malaysia sample assets. It checks
-the local solution against the source balances and times scenario updates
-separately from constructing the first network.
+The [GMPA runner](experiments/gmpa/README.md) reads compatible case folders
+from a separate checkout. It supports the one-, two- and four-country
+samples, checks decisions against the source assets and can export results
+as CSV. The optional screened backend uses the CPU. Keep the sample
+data, solver logs and generated reports outside version control.
 
 Released under the [MIT License](LICENSE).

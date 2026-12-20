@@ -99,7 +99,18 @@ def reference_targets(
     return targets
 
 
-def measure(args: argparse.Namespace, targets: dict[str, float]) -> list[dict[str, object]]:
+def export_tables(result: st.Result, scenario: str, path: Path) -> None:
+    """Write checked decisions and original row prices using the GMPA scenario name."""
+    path.mkdir(parents=True)
+    for table in ("states", "flows", "balances", "costs"):
+        frame = getattr(result, table)
+        labelled = frame.rename(index={"base": scenario}, level="scenario")
+        labelled.to_csv(path / f"{table}.csv", mode="x")
+
+
+def measure(
+    args: argparse.Namespace, targets: dict[str, float], export: Path | None = None
+) -> list[dict[str, object]]:
     records = []
     case = network = decisions = None
     for scenario in args.scenarios:
@@ -152,6 +163,12 @@ def measure(args: argparse.Namespace, targets: dict[str, float]) -> list[dict[st
         if isinstance(backend, st.ScreenedHighsBackend) and backend.last_run is not None:
             data["screening"] = asdict(backend.last_run)
             data["highs_s"] = backend.last_run.highs_s
+        if export is not None:
+            path = export / str(len(records) + 1)
+            started = perf_counter()
+            export_tables(result, scenario, path)
+            data["export_s"] = perf_counter() - started
+            data["tables"] = str(path)
         records.append(data)
         print(
             f"{scenario:4s} {objective:.9f}    {data['total_s']:.4f}s total"
@@ -183,6 +200,11 @@ def main() -> None:
     )
     parser.add_argument("--repeat", type=int, default=3, help="Independent series from scratch")
     parser.add_argument("--reference", type=Path, help="JSON from reference.py")
+    parser.add_argument(
+        "--export",
+        type=Path,
+        help="New directory for audited state, flow, balance and cost CSVs",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.repeat < 1:
@@ -195,6 +217,16 @@ def main() -> None:
         args.tight_primal = True
     if args.output.exists():
         parser.error("Use a new report file")
+    if args.export is not None:
+        destination = args.export.resolve()
+        files = [args.output] + ([args.solver_log] if args.solver_log else [])
+        if destination.exists() or any(
+            destination == f.resolve()
+            or destination in f.resolve().parents
+            or f.resolve() in destination.parents
+            for f in files
+        ):
+            parser.error("Use a new export directory separate from the report and solver log")
     source = revision(args.repository)
     try:
         args.options = highs_options(
@@ -231,11 +263,14 @@ def main() -> None:
         "runs": [],
         "series_wall_s": [],
     }
-    for _ in range(args.repeat):
+    if args.export is not None:
+        args.export.mkdir(parents=True)
+    for series in range(1, args.repeat + 1):
         gc.collect()
         start = perf_counter()
         with defer_collection(args.defer_gc):
-            report["runs"].append(measure(args, targets))
+            export = args.export / str(series) if args.export is not None else None
+            report["runs"].append(measure(args, targets, export))
         if args.defer_gc:
             gc.collect()
         report["series_wall_s"].append(perf_counter() - start)

@@ -219,6 +219,37 @@ def check_collection() -> None:
     assert gc.isenabled() == enabled
 
 
+def check_export(folder: Path) -> None:
+    args = argparse.Namespace(
+        case="test",
+        repository=folder,
+        timesteps=600,
+        scenarios=["7", "4"],
+        backend="scipy",
+        options={},
+        fresh=False,
+    )
+    output = folder / "tables"
+    with patch("benchmark.load_case", return_value=fixture()):
+        rows = measure(args, {"7": 36.0, "4": 54.0}, output)
+    for i, row in enumerate(rows, 1):
+        path = output / str(i)
+        assert row["tables"] == str(path)
+        assert row["export_s"] >= 0
+        for table in ("states", "flows", "balances", "costs"):
+            frame = pd.read_csv(path / f"{table}.csv", dtype={"scenario": str})
+            assert set(frame.scenario) == {row["scenario"]}
+        costs = pd.read_csv(path / "costs.csv")
+        assert math.isclose(costs.weighted_cost.sum(), row["objective"])
+        assert pd.read_csv(path / "balances.csv").dual.notna().all()
+    with (
+        patch("benchmark.load_case", return_value=fixture()),
+        np.testing.assert_raises(RuntimeError),
+    ):
+        measure(args, {"7": 0}, folder / "rejected")
+    assert not (folder / "rejected").exists()
+
+
 def check_distributions() -> None:
     installed = {"tz-highspy": "1", "tz-highspy-extras": "1"}
 
@@ -244,6 +275,7 @@ def run() -> None:
         check_sampling(Path(folder))
         check_custom_case(Path(folder))
         check_logging(Path(folder))
+        check_export(Path(folder))
     check_distributions()
     check_collection()
     check_series()
