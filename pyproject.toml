@@ -26,6 +26,7 @@ dependencies = [
 
 [project.optional-dependencies]
 highs = ["highspy>=1.12,<2"]
+screened = ["highspy>=1.12,<2", "pymetis>=2025.2.2"]
 
 [dependency-groups]
 dev = [

@@ -1,0 +1,194 @@
+"""Sparse Newton steps for LP screening. No candidate is a solver result here."""
+
+from __future__ import annotations
+
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from scipy.sparse import csr_matrix
+
+Vector = NDArray[np.float64]
+Mask = NDArray[np.bool_]
+Indices = NDArray[np.intp]
+
+
+def _triangle(matrix: csr_matrix, offset: int, size: int) -> tuple[Indices, Indices, Vector]:
+    """Indices and products for the upper triangle of -T diag(u) Tᵀ.
+
+    Each column of T has at most ten entries. Group products by positions in
+    a column to avoid a Python loop over the dispatch variables.
+    """
+    counts = np.diff(matrix.indptr)
+    positions = []
+    weights = []
+    columns = []
+    for left in range(counts.max(initial=0)):
+        group = np.flatnonzero(counts > left)
+        start = matrix.indptr[group]
+        a = start + left
+        col = matrix.indices[a].astype(np.intp) + offset
+        for right in range(left + 1):
+            b = start + right
+            positions.append(col * size + matrix.indices[b] + offset)
+            columns.append(group)
+            weights.append(-matrix.data[a] * matrix.data[b])
+    if not positions:
+        empty = np.empty(0, dtype=np.intp)
+        return empty, empty, np.empty(0)
+    return np.concatenate(positions), np.concatenate(columns), np.concatenate(weights)
+
+
+class _Ordering:
+    """Compute one nested dissection order and reuse the CSC scatter each step."""
+
+    def __init__(self, size: int, positions: Indices) -> None:
+        from scipy import sparse
+
+        col, row = np.divmod(positions, size)
+        # Entry IDs start at one so conversion to a symmetric graph keeps
+        # structural zeros, even when two contributions happen to cancel.
+        ids = np.arange(1, len(col) + 1, dtype=np.intp)
+        upper = sparse.csc_matrix((ids, (row, col)), shape=(size, size))
+        symmetric = upper + sparse.triu(upper, k=1).T
+        if size <= 128:
+            order = np.arange(size)
+        else:
+            try:
+                metis = import_module("pymetis")
+            except ImportError as exc:
+                raise ImportError("Install stevfns[screened] for nested dissection") from exc
+            graph = symmetric.tocsr()
+            graph.setdiag(0)
+            graph.eliminate_zeros()
+            graph.sort_indices()
+            dtype = metis.zero_copy_dtype()
+            adjacency = metis.CSRAdjacency(
+                graph.indptr.astype(dtype), graph.indices.astype(dtype)
+            )
+            order = np.asarray(
+                metis.nested_dissection(adjacency, options=metis.Options(seed=42, nseps=2))[0]
+            )
+        self.order = order
+        self.inverse = np.argsort(order)
+        self.matrix = symmetric[order][:, order].tocsc()
+        self.matrix.sort_indices()
+        self.scatter = self.matrix.data - 1
+
+    def factor(self, values: Vector, pivot: float) -> Any:
+        from scipy.sparse.linalg import splu
+
+        self.matrix.data = values[self.scatter]
+        return splu(
+            self.matrix,
+            permc_spec="NATURAL",
+            diag_pivot_thresh=pivot,
+            options={"SymmetricMode": True},
+        )
+
+
+class NewtonSystem:
+    """Condense the symmetric system [D Aᵀ; A -S] for positive diagonals D, S.
+
+    Retain free and highly connected columns K. Eliminate short columns J
+    together with at most one two-entry inequality per column. For example,
+    one dispatch column and its hourly peak row give the local block
+
+        [d a]⁻¹     [u  v]
+        [a -s]   =  [v -l] .
+
+    Store its three weights rather than subtracting two nearly equal numbers
+    when a peak binds. Unpaired columns have u = 1/d. This is algebraic
+    elimination, including the effects of all rows, costs and links.
+    """
+
+    def __init__(self, matrix: csr_matrix, free: Mask, equality: Mask) -> None:
+        keep = free | (np.bincount(matrix.indices, minlength=len(free)) > 10)
+        self.k = np.flatnonzero(keep)
+        self.j = np.flatnonzero(~keep)
+        short = matrix[:, ~keep]
+        long = matrix[:, keep]
+        candidates = np.flatnonzero(
+            ~equality & (np.diff(short.indptr) == 1) & (np.diff(long.indptr) == 1)
+        )
+        incident = short.indices[short.indptr[candidates]]
+        self.pairs = candidates[np.unique(incident, return_index=True)[1]]
+        other = np.ones(len(equality), dtype=bool)
+        other[self.pairs] = False
+        self.rows = np.flatnonzero(other)
+        left, right = short.indptr[self.pairs], long.indptr[self.pairs]
+        self.local, self.hub = short.indices[left], long.indices[right]
+        self.a, self.b = short.data[left], long.data[right]
+
+        # In the remaining rows A = [T C]. Precompute the gather and scatter
+        # indices for C - T diag(v) B and -S - T diag(u) Tᵀ.
+        self.t = short[other].tocsr()
+        self.tt = self.t.T.tocsr()
+        coupling = long[other].tocoo()
+        n = len(self.k)
+        self.size = size = n + len(self.rows)
+        triangle, self.ui, self.uw = _triangle(self.tt, n, size)
+        paired = self.t[:, self.local].tocoo()
+        self.vi = paired.col
+        self.vw = -paired.data * self.b[self.vi]
+        positions = np.concatenate(
+            [
+                np.arange(size, dtype=np.intp) * (size + 1),
+                (coupling.row.astype(np.intp) + n) * size + coupling.col,
+                triangle,
+                (paired.row.astype(np.intp) + n) * size + self.hub[self.vi],
+            ]
+        )
+        pattern, self.scatter = np.unique(positions, return_inverse=True)
+        self.ordering = _Ordering(size, pattern)
+        self.entries = np.empty(len(positions))
+        start = size + coupling.nnz
+        self.entries[size:start] = coupling.data
+        self.u_terms = self.entries[start : start + len(self.ui)]
+        self.v_terms = self.entries[start + len(self.ui) :]
+
+    def factor(self, d: Vector, s: Vector, regularization: float, pivot: float = 0.0) -> None:
+        """Refresh only the diagonal-dependent weights and numerical factors."""
+        local, hub, a, b = self.local, self.hub, self.a, self.b
+        dj = d[self.j] + regularization
+        sq = s[self.pairs] + regularization
+        inv = 1 / (dj[local] * sq + a * a)
+        self.u = 1 / dj
+        self.u[local] = sq * inv
+        self.v = a * inv
+        self.lam = dj[local] * inv
+        n = len(self.k)
+        self.entries[:n] = (
+            d[self.k] + regularization + np.bincount(hub, b * b * self.lam, minlength=n)
+        )
+        self.entries[n : self.size] = -s[self.rows] - regularization
+        np.multiply(self.uw, self.u[self.ui], out=self.u_terms)
+        np.multiply(self.vw, self.v[self.vi], out=self.v_terms)
+        values = np.bincount(self.scatter, self.entries)
+        self.lu = self.ordering.factor(values, pivot)
+
+    def solve(self, primal: Vector, dual: Vector) -> tuple[Vector, Vector]:
+        """Solve for both blocks, recovering the eliminated components in LP order."""
+        local, hub, b = self.local, self.hub, self.b
+        p, q = primal[self.j], dual[self.pairs]
+        x = self.u * p
+        x[local] += self.v * q
+        w = self.v * p[local] - self.lam * q
+        n = len(self.k)
+        rhs = np.empty(self.size)
+        rhs[:n] = primal[self.k] - np.bincount(hub, b * w, minlength=n)
+        rhs[n:] = dual[self.rows] - self.t @ x
+        result = self.lu.solve(rhs[self.ordering.order])[self.ordering.inverse]
+
+        dx, dw = np.empty_like(primal), np.empty_like(dual)
+        dx[self.k], dw[self.rows] = result[:n], result[n:]
+        p -= self.tt @ result[n:]
+        q -= b * result[:n][hub]
+        x = self.u * p
+        x[local] += self.v * q
+        dx[self.j] = x
+        dw[self.pairs] = self.v * p[local] - self.lam * q
+        return dx, dw

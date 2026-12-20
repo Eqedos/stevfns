@@ -1,0 +1,184 @@
+"""Interior estimates for screening. Only the original LP can certify a result."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from ._newton import Mask, NewtonSystem, Vector
+
+if TYPE_CHECKING:
+    from scipy.sparse import csr_matrix
+
+
+@dataclass(frozen=True)
+class Estimate:
+    """Small ratios suggest a variable at zero or an inequality at its limit."""
+
+    variables: Vector
+    slacks: Vector
+    iterations: int
+    system_size: int
+
+
+def _equilibrate(
+    matrix: csr_matrix, rhs: Vector, cost: Vector
+) -> tuple[csr_matrix, Vector, Vector]:
+    """Apply six simultaneous infinity-norm row and column scaling passes."""
+    scaled = matrix.copy()
+    col = matrix.indices
+    row = np.repeat(np.arange(len(rhs), dtype=np.int32), np.diff(matrix.indptr))
+    r = np.ones_like(rhs)
+    c = np.ones_like(cost)
+    absolute = np.abs(matrix.data)
+    for _ in range(6):
+        values = absolute * c[col] * r[row]
+        rn = np.maximum(0.001 * r * abs(rhs), 1e-12)
+        cn = np.maximum(0.001 * c * abs(cost), 1e-12)
+        np.maximum.at(rn, row, values)
+        np.maximum.at(cn, col, values)
+        r /= np.sqrt(rn)
+        c /= np.sqrt(cn)
+    # Balance primal and dual units without changing the equilibrated matrix.
+    r /= 10
+    c *= 10
+    scaled.data *= c[col] * r[row]
+    return scaled, rhs * r, cost * c
+
+
+def _step(x: Vector, dx: Vector) -> float:
+    return -1.0 / min(-1.0, float(np.min(dx / x)))
+
+
+@dataclass
+class _Direction:
+    dx: Vector
+    dw: Vector
+    dz: Vector
+    ds: Vector
+    primal: float
+    dual: float
+
+
+@dataclass
+class _Step:
+    """One factorization shared by the affine and centering directions."""
+
+    system: NewtonSystem
+    free: Mask
+    equality: Mask
+    x: Vector
+    w: Vector
+    z: Vector
+    s: Vector
+    rd: Vector
+    rp: Vector
+
+    def direction(self, cx: Vector, cs: Vector) -> _Direction:
+        dx, dw = self.system.solve(cx - self.z - self.rd, self.rp + self.s - cs)
+        dz = cx - self.z - (self.z / self.x) * dx
+        ds = cs - self.s - (self.s / self.w) * dw
+        # Only nonnegative components restrict the step to the boundary.
+        primal = min(
+            _step(self.x, np.where(self.free, 0, dx)), _step(self.s + self.equality, ds)
+        )
+        dual = min(_step(self.w, np.where(self.equality, 0, dw)), _step(self.z + self.free, dz))
+        return _Direction(dx, dw, dz, ds, primal, dual)
+
+    def correct(self, gap: float, count: int) -> _Direction:
+        """Mehrotra predictor-corrector with one optional centrality correction."""
+        a = self.direction(np.zeros_like(self.z), np.zeros_like(self.s))
+        tx = (self.x + a.primal * a.dx) * (self.z + a.dual * a.dz)
+        ts = (self.s + a.primal * a.ds) * (self.w + a.dual * a.dw)
+        ratio = float(tx.sum() + ts.sum()) / gap
+        mu = gap / count
+        target = mu * min(max(ratio, 0.0), 1.0) ** 3
+        cx = np.where(self.free, 0, (target - a.dx * a.dz) / self.x)
+        cs = np.where(self.equality, 0, (target - a.dw * a.ds) / self.w)
+        d = self.direction(cx, cs)
+        if min(d.primal, d.dual) > 0.96:
+            return d
+
+        # Try to extend both steps while avoiding extreme products. A failed
+        # correction costs one triangular solve, never another factorization.
+        ap = min(1.0, 0.995 * d.primal + 0.1)
+        ad = min(1.0, 0.995 * d.dual + 0.1)
+        tx = (self.x + ap * d.dx) * (self.z + ad * d.dz)
+        ts = (self.s + ap * d.ds) * (self.w + ad * d.dw)
+        bar = max(target, mu * 1e-4)
+
+        def adjust(t: Vector) -> Vector:
+            return np.maximum(np.clip(t, 0.1 * bar, 10 * bar) - t, -10 * bar)
+
+        extra = self.direction(
+            cx + np.where(self.free, 0, adjust(tx) / self.x),
+            cs + np.where(self.equality, 0, adjust(ts) / self.w),
+        )
+        if (
+            min(extra.primal, extra.dual) > 1.01 * min(d.primal, d.dual)
+            and extra.primal + extra.dual > d.primal + d.dual
+        ):
+            return extra
+        return d
+
+
+def _start(values: Vector, unrestricted: Mask) -> Vector:
+    return np.where(unrestricted, values, np.maximum(0.5, abs(values)) + 0.1)
+
+
+def estimate(
+    matrix: csr_matrix, rhs: Vector, cost: Vector, free: Mask, equality: Mask
+) -> Estimate | None:
+    """Propose an active set using the full continuous problem and both residuals.
+
+    Minimize cᵀx with Ax + s = b and reduced costs z = c + Aᵀw.
+    Free variables have z = 0. Equality rows have s = 0. In either
+    case the associated multiplier is unrestricted. The barrier is only a
+    guide. Keep the best usable estimate if later steps become unstable.
+    """
+    a, b, c = _equilibrate(matrix, rhs, cost)
+    at = a.T.tocsr()
+    system = NewtonSystem(a, free, equality)
+    system.factor((~free).astype(float), (~equality).astype(float), 1e-6)
+    x, _ = system.solve(np.zeros_like(c), b)
+    w = -system.solve(c, np.zeros_like(b))[1]
+    z = _start(c + at @ w, free)
+    s = _start(b - a @ x, equality)
+    z[free], s[equality] = 0.0, 0.0
+    x, w = _start(x, free), _start(w, equality)
+    count = int(np.count_nonzero(~free) + np.count_nonzero(~equality))
+    best = None
+    score = np.inf
+    for iteration in range(160):
+        rd, rp = c + at @ w - z, b - a @ x - s
+        gap = float(x @ z + w @ s)
+        error = max(float(abs(rd).max()), float(abs(rp).max()))
+        merit = max(gap, abs(float(c @ x + b @ w)), error * 100)
+        if not np.isfinite(merit) or gap <= 0:
+            break
+        if merit < min(score, 0.1):
+            score = merit
+            best = Estimate(
+                x / (z + free), s / np.where(equality, 1.0, w), iteration, system.size
+            )
+            if merit <= 1e-5:
+                break
+        if best is not None and (iteration - best.iterations > 6 or merit > score * 100):
+            break
+
+        positive = np.where(free, 1.0, x)
+        prices = np.where(equality, 1.0, w)
+        try:
+            system.factor(z / positive, s / prices, 1e-9, 1e-8 if gap < 0.003 else 0.0)
+            step = _Step(system, free, equality, positive, prices, z, s, rd, rp)
+            direction = step.correct(gap, count)
+        except (RuntimeError, FloatingPointError):
+            break
+        ap, ad = 0.995 * direction.primal, 0.995 * direction.dual
+        x += ap * direction.dx
+        s += ap * direction.ds
+        w += ad * direction.dw
+        z += ad * direction.dz
+    return best
