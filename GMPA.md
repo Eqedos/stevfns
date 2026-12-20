@@ -51,8 +51,8 @@ the first run and its first scenario.
 The JSON report is at `benchmark-results/gmpa/four.json`. Open
 `runs[0][0]` for the scenario. Check `source_violation` and
 `source_objective_difference` against the absolute tolerance of `1e-6`.
-These measure agreement with the original expressions at the returned
-decisions. To compare with an independent optimum, run step 3.
+These measure agreement with the original bounds, balances and cost at
+the returned decisions. To compare with an independent optimum, run step 3.
 
 Use a **new JSON name and export directory** on each run. Omit `--export`
 for timings alone. All generated files under `benchmark-results/` are
@@ -147,13 +147,57 @@ uv run --locked --extra screened python experiments/gmpa/benchmark.py ../stevfns
 
 Look in `1/1/` for `2C` and `1/2/` for `2.5C`.
 
+## 5. Work with the results in Python
+
+For interactive analysis without CSV files, start Python from the runner
+folder. The adapter lives in the repository. These commands start in the
+`stevfns` folder.
+
+```sh
+cd experiments/gmpa
+uv run --locked --extra screened python
+```
+
+Paste this example into the Python prompt. It reuses the same network
+and solver for Indonesia's two budgets.
+
+```python
+from pathlib import Path
+
+import stevfns as st
+from adapter import load_case
+
+source = Path("../../../stevfns-gmpa").resolve()
+case = load_case(source, "sample_autarky", "2C", timesteps=600)
+network, decisions = case.network()
+solver = st.ScreenedHighsBackend()
+
+first = network.optimize(backend=solver)
+print("2C", first.objective, solver.last_run.method, case.audit(first, decisions))
+
+case.select("2.5C")
+second = network.optimize(backend=solver)
+print("2.5C", second.objective, solver.last_run.method, case.audit(second, decisions))
+print(second.balances.head())
+print(second.costs.sort_values("weighted_cost", ascending=False).head())
+```
+
+The two numbers in each audit are the largest bound or balance violation
+and the absolute cost difference. Run the audit before changing the budget.
+`first` retains its original results. In memory, each solve has one scenario
+called `base`. The CSV exporter labels it with the GMPA name instead. For
+different technology inputs, load a new case. Type `exit()` and then run
+`cd ../..` to return to `stevfns`.
+
 ## Interpret the solver choice
 
 The runner translates supported continuous GMPA assets into linear programs.
-It can represent peak capacity limits exactly. A new type of asset may
-need a translation rule. Integer investment choices and general nonlinear
-rules are outside this solver's scope. Resolve unsupported rules in the
-model before comparing costs.
+It accepts scalar and vector decisions with signed or fixed bounds.
+The screened backend can represent peak limits, absolute penalties and
+convex tiered costs exactly. New asset expressions may need a translation
+rule. Integer investment choices and general nonlinear rules are outside
+this solver's scope. Keep those decisions in the original model unless
+your team has validated a continuous formulation for the case.
 
 | `screening.method` | Meaning |
 | --- | --- |

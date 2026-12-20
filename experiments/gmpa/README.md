@@ -130,15 +130,25 @@ comparing runs since the first solve also compiles the model.
 
 ## What the local run does
 
-Each asset is one process occurrence at tick zero with a named vector of
-states for dispatch, stock and investment. Offsets on its input and output
+Each asset is one process occurrence at tick zero with states for dispatch,
+stock and investment. The translator accepts real continuous scalar and
+vector decisions, including free, nonnegative, nonpositive, fixed and
+individually bounded components. It handles affine sums, indexing,
+constant weights in vector dot products and division by nonzero constants.
+Integer, binary and matrix decisions require a different translation.
+
+Offsets on the asset's input and output
 arrows connect to the original resource times. The adapter preserves
 location, conversion losses, stock continuity, equality balances and
 curtailment overrides. It combines parallel ports at the same endpoint.
 For a curtailing resource supplied with capacity minus peak dispatch,
-a local peak state bounds each dispatch from above. Other uses of maxima
-are rejected. The listed samples and the earlier `sample_collab` are examples
-of this format.
+a local peak state bounds each dispatch from above. This handles the
+samples' vector reduction `cp.max(dispatch)`. For elementwise
+`cp.maximum` and `cp.abs`, use `--backend screened`. The backend can
+lift these into LP constraints in convex costs and compatible inequalities.
+Exact balance rows still require affine expressions. For example, a
+tiered cost can use `cp.sum(cp.maximum(2 * x, 3 * x - 50))`. See the
+[supported LP reformulations](../../docs/backends.md#screened-highs).
 
 Each series starts from scratch and includes all samples, including the
 first. Further scenarios reuse the network only when their three parameter
@@ -224,8 +234,9 @@ STEVFNs tables, including auxiliary peak states introduced by the importer.
 The JSON records `tables` and `export_s` for each scenario. CSV writing is
 included in `series_wall_s` and excluded from `total_s`.
 
-The audit sends the decisions back through the original expressions,
-including each maximum before reformulation. Source balances and costs
+The audit checks each decision against the source variable's domain and
+sends the returned values through the original expressions, including
+each maximum before reformulation. Source bounds, balances and costs
 must agree to an absolute tolerance of 1e-6. Providing `--reference`
 also requires agreement with the separate optimal solve at that tolerance.
 Use `uv run --locked python experiments/gmpa/check.py` to test the mapping on

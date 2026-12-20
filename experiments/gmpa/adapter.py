@@ -43,7 +43,7 @@ class Decision:
 
 
 class Expressions:
-    """Map each vector component to a state of its own asset occurrence."""
+    """Map real scalar and vector decisions to states of their own asset."""
 
     def __init__(self, process: str, decisions: dict[int, Decision]):
         self.process = process
@@ -51,28 +51,39 @@ class Expressions:
         self.cache = {}
         self.limits = []
         self.peaks = 0
-        self.names = set()
+        self.components = 0
+        self.names = {"peak"}  # Reserved for the dispatch envelope.
 
     def variable(self, var):
-        if (
-            var.ndim != 1
-            or not var.attributes["nonneg"]
-            or any(
-                value is not None and value is not False
-                for name, value in var.attributes.items()
-                if name != "nonneg"
-            )
+        attrs = var.attributes
+        if var.ndim > 1 or any(
+            value is not None and value is not False
+            for name, value in attrs.items()
+            if name not in {"nonneg", "nonpos", "bounds"}
         ):
-            raise st.UnsupportedModelError("Expected a nonnegative continuous vector")
+            raise st.UnsupportedModelError("Expected a real continuous scalar or vector")
         if var.id in self.decisions:
             raise st.UnsupportedModelError("Cross-asset variables require explicit links")
         name = var.name()
-        if name in self.names:
+        while name in self.names:
             name = f"{name}#{var.id}"
         self.names.add(name)
-        states = [st.State(f"{name}[{i}]") for i in range(var.size)]
+        # An unmarked CVXPY variable is free. Preserve explicit bounds,
+        # including fixed components, instead of using the state default.
+        lower = 0.0 if attrs["nonneg"] else -math.inf
+        upper = 0.0 if attrs["nonpos"] else math.inf
+        if attrs.get("bounds") is None:
+            states = [st.State(f"{name}[{i}]", lower, upper) for i in range(var.size)]
+        else:
+            lo, hi = attrs["bounds"]
+            low = np.maximum(lower, np.broadcast_to(lo, (var.size,)))
+            high = np.minimum(upper, np.broadcast_to(hi, (var.size,)))
+            states = [
+                st.State(f"{name}[{i}]", float(low[i]), float(high[i])) for i in range(var.size)
+            ]
         self.decisions[var.id] = Decision(var, self.process, states)
-        return np.array(states, dtype=object)
+        self.components += len(states)
+        return np.array(states, dtype=object) if var.ndim else states[0]
 
     def convert(self, expr):
         if not isinstance(expr, cp.Expression):
@@ -92,21 +103,40 @@ class Expressions:
             return np.asarray(value, dtype=float) if expr.ndim else float(value)
         args = [self.convert(a) for a in expr.args]
         x = args[0]
-        # Only the operations present in the sample assets are supported.
         match type(expr).__name__:
             case "index" if len(expr.key) == 1:
                 part = x[expr.key]
                 return part if expr.ndim else part.item()
             case "Promote":
                 return np.broadcast_to(x, expr.shape)
+            case "reshape" if expr.args[0].ndim <= 1 and expr.ndim <= 1:
+                # CVXPY inserts a reshape when stacking scalar choices.
+                return np.asarray(x).reshape(expr.shape) if expr.ndim else np.asarray(x).item()
             case "Hstack" if expr.ndim == 1:
                 return np.concatenate(args)
             case "AddExpression":
                 return _sum(args)
             case "NegExpression":
                 return -x
+            case "abs":
+                return abs(x)
+            case "maximum":
+                # Keep the expression intact so the backend can check its
+                # direction after accounting for the sign of each endpoint.
+                maximum = np.frompyfunc(st.maximum, 2, 1)
+                for other in args[1:]:
+                    x = maximum(x, other)
+                return x
             case "multiply":
                 return x * args[1]
+            case "DivExpression" if expr.args[1].is_constant():
+                if np.any(np.asarray(args[1]) == 0):
+                    raise ValueError("GMPA division by zero")
+                return x / args[1]
+            case "MulExpression" if expr.args[0].ndim == expr.args[1].ndim == 1:
+                if not any(arg.is_constant() for arg in expr.args):
+                    raise st.UnsupportedModelError("Expected constant dot product weights")
+                return _sum(x * args[1])
             case "MulExpression" if expr.args[0].ndim == 2 and expr.args[1].ndim == 1:
                 if x.dtype == object:
                     raise st.UnsupportedModelError("Expected a constant coefficient matrix")
@@ -197,20 +227,32 @@ class Case:
                 connections[port] = resource
                 ports = outputs if output else inputs
                 ports[port] = st.Arrow(_sum(flows), delay=time if output else -time)
-            network.add(
-                asset.name,
-                st.Process(
-                    asset.name, inputs=inputs, outputs=outputs, cost=cost, limits=rules.limits
-                ),
-                connections=connections,
-            )
+            ports = {"inputs": inputs, "outputs": outputs, "limits": rules.limits}
+            process = st.Process(asset.name, cost=cost, **ports)
+            if len(process.states) < rules.components + rules.peaks:
+                # An index or a zero matrix column can leave a vector component
+                # unused. Keep its domain and export slot without changing cost.
+                unused = (
+                    state
+                    for decision in decisions.values()
+                    if decision.process == asset.name
+                    for state in decision.states
+                    if state.name not in process.states
+                )
+                process = st.Process(asset.name, cost=cost + 0 * _sum(unused), **ports)
+            network.add(asset.name, process, connections=connections)
         return network, list(decisions.values())
 
     def audit(self, result: st.Result, decisions: list[Decision]) -> tuple[float, float]:
         """Replay the local solution against all original, unlifted asset rules."""
+        worst = 0.0
         for d in decisions:
             cols = [result.model.columns["base", d.process, 0, s.name] for s in d.states]
-            d.source.save_value(np.array([result.solution.values[c] for c in cols]))
+            values = np.array([result.solution.values[c] for c in cols]).reshape(d.source.shape)
+            # Check the source domain independently, then replay the actual
+            # decisions, preserving any discrepancy in the flows and costs.
+            worst = max(worst, float(np.max(abs(d.source.project(values) - values))))
+            d.source.save_value(values)
         residuals = defaultdict(list)
         for asset in self.assets:
             for e in asset.endpoints:
@@ -220,11 +262,13 @@ class Case:
                 residuals[e.resource, e.time].append(-value if e.output else value)
         if residuals.keys() != self.balances.keys():
             raise ValueError("Original balance endpoints changed")
-        worst = 0.0
         for key, terms in residuals.items():
             residual = math.fsum(terms)
             worst = max(worst, residual if self.balances[key] else abs(residual))
-        cost = math.fsum(float(asset.cost.value) for asset in self.assets)
+        cost = math.fsum(
+            float(a.cost.value if isinstance(a.cost, cp.Expression) else a.cost)
+            for a in self.assets
+        )
         gap = abs(cost - result.objective)
         if not (worst < 1e-6 and gap < 1e-6):
             raise ValueError(f"Source violation {worst}, objective difference {gap}")

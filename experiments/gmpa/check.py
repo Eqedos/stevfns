@@ -4,6 +4,7 @@ import argparse
 import gc
 import json
 import math
+from dataclasses import replace
 from importlib.metadata import PackageNotFoundError
 from importlib.util import find_spec
 from itertools import product
@@ -58,6 +59,117 @@ def fixture() -> Case:
         budget.value = np.array([float(name)])
 
     return Case([supply, other, demand], balances, select)
+
+
+def check_decision_domains() -> None:
+    """Match signed scalar decisions and different bounds per vector component."""
+    bids = cp.Variable(3, bounds=[np.array([-2, 2, 1]), np.array([5, 2, 4])], name="bid")
+    trade = cp.Variable(bounds=[-4, -1], name="trade")
+    returns = cp.Variable(nonpos=True, name="trade")
+    signed = cp.Variable(name="exchange")
+    demand = cp.Parameter(value=7.0)
+    supply = cp.sum(bids) + trade + returns
+    cost = bids @ np.array([1.0, 0.5, 7.0]) + signed / 2
+    cost -= np.array([2.0, 1.0]) @ cp.hstack([trade, returns])
+    reference = cp.Problem(cp.Minimize(cost), [supply == demand, signed == -3])
+    source = Asset(
+        "market", cost, [Endpoint("goods", 0, True, supply), Endpoint("net", 1, True, signed)]
+    )
+    order = Asset(
+        "order",
+        cp.Constant(0),
+        [Endpoint("goods", 0, False, demand, True), Endpoint("net", 1, False, -3)],
+    )
+
+    def select(name):
+        demand.value = float(name)
+
+    case = Case([source, order], {("goods", 0): False, ("net", 1): False}, select)
+    backends = [st.SciPyBackend(), st.CVXPYBackend()]
+    if find_spec("highspy"):
+        backends.extend([TimedHighs(), st.ScreenedHighsBackend(min_columns=0)])
+    for backend in backends:
+        network, decisions = case.network()
+        for quantity in ("7", "9"):
+            case.select(quantity)
+            objective = reference.solve(solver=cp.SCIPY)
+            assert reference.status == cp.OPTIMAL
+            expected = [d.source.value.copy() for d in decisions]
+            result = network.optimize(backend=backend)
+            assert math.isclose(result.objective, objective, rel_tol=0, abs_tol=1e-6)
+            assert max(case.audit(result, decisions)) < 1e-6
+            for d, value in zip(decisions, expected, strict=True):
+                assert d.source.value.shape == d.source.shape
+                np.testing.assert_allclose(d.source.value, value, atol=1e-6)
+
+    # The balance still adds up and replaying the cost gives the same result
+    # as evaluating the local rules. Only the fixed second bid is violated.
+    values = list(result.solution.values)
+    for state, delta in (("bid[0]", -0.5), ("bid[1]", 0.5)):
+        values[result.model.columns["base", "market", 0, state]] += delta
+    bad = replace(result, solution=replace(result.solution, values=tuple(values)))
+    with np.testing.assert_raises_regex(ValueError, "Source violation"):
+        case.audit(bad, decisions)
+    for var in (cp.Variable(boolean=True), cp.Variable(complex=True), cp.Variable((2, 2))):
+        with np.testing.assert_raises(st.UnsupportedModelError):
+            Expressions("unsupported", {}).convert(var)
+    with np.testing.assert_raises(st.UnsupportedModelError):
+        Expressions("nonlinear", {}).convert(cp.Variable(2) @ cp.Variable(2))
+    with np.testing.assert_raises(ValueError):
+        Expressions("undefined", {}).convert(trade / 0)
+
+
+def check_piecewise_costs() -> None:
+    delivery = cp.Variable(3, nonneg=True)
+    quantities = np.array([1.0, 3.0, 5.0])
+    rates = cp.maximum(2 * delivery, 3 * delivery - 3, 5 * delivery - 12)
+    cost = cp.sum(rates + 0.5 * cp.abs(delivery - 2))
+    reference = cp.Problem(cp.Minimize(cost), [delivery == quantities])
+    objective = reference.solve(solver=cp.SCIPY)
+    assert reference.status == cp.OPTIMAL
+    goods = [Endpoint("goods", t, True, delivery[t]) for t in range(3)]
+    orders = [Endpoint("goods", t, False, q) for t, q in enumerate(quantities)]
+    case = Case(
+        [Asset("supplier", cost, goods), Asset("orders", cp.Constant(0), orders)],
+        {("goods", t): False for t in range(3)},
+        lambda name: None,
+    )
+    network, decisions = case.network()
+    backends = [st.CVXPYBackend()]
+    if find_spec("highspy"):
+        backends.append(st.ScreenedHighsBackend(min_columns=0))
+    for backend in backends:
+        result = network.optimize(backend=backend)
+        assert math.isclose(result.objective, objective, rel_tol=0, abs_tol=1e-6)
+        assert max(case.audit(result, decisions)) < 1e-6
+
+    if find_spec("highspy"):
+        # Exact equality balances may never substitute a loose epigraph.
+        goods[0].expr = cp.abs(delivery[0] - 1)
+        network, _ = case.network()
+        with np.testing.assert_raises(st.UnsupportedModelError):
+            network.optimize(backend=st.ScreenedHighsBackend())
+
+
+def check_partially_used_decisions() -> None:
+    # The middle component never enters a rule, yet has a nonzero lower bound.
+    x = cp.Variable(3, bounds=[np.array([0, 2, -1]), np.array([3, 4, -1])], name="orders")
+    case = Case(
+        [
+            Asset("supply", x[0], [Endpoint("goods", 0, True, x[0] + x[2])]),
+            Asset("demand", 0, [Endpoint("goods", 0, False, 1)]),
+        ],
+        {("goods", 0): False},
+        lambda name: None,
+    )
+    network, decisions = case.network()
+    result = network.optimize(backend=st.SciPyBackend())
+    assert len(result.states) == 3
+    assert max(case.audit(result, decisions)) < 1e-6
+    assert result.objective == 2
+    assert x.value[0] == 2
+    assert 2 <= x.value[1] <= 4
+    assert x.value[2] == -1
 
 
 def check_sampling(folder: Path) -> None:
@@ -280,6 +392,9 @@ def run() -> None:
         check_logging(Path(folder))
         check_export(Path(folder))
     check_distributions()
+    check_decision_domains()
+    check_piecewise_costs()
+    check_partially_used_decisions()
     check_collection()
     check_series()
     backends = [st.SciPyBackend(), st.CVXPYBackend()]
