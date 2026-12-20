@@ -24,8 +24,8 @@ class SciPyBackend:
         import numpy as np
         from scipy.optimize import linprog
 
-        check_fixed_rows(model)
         if not model.variables:
+            check_fixed_rows(model)
             return Solution((), "constant")
 
         lp = assemble(model)

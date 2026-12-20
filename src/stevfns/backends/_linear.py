@@ -12,7 +12,7 @@ from numpy.typing import NDArray
 
 from stevfns.expressions import Call, Constant, Expr
 from stevfns.model import Model, Ref, Row
-from stevfns.solution import UnsupportedModelError
+from stevfns.solution import UnsupportedModelError, check_fixed_row
 
 if TYPE_CHECKING:
     from scipy.sparse import csr_matrix
@@ -53,6 +53,10 @@ def objective_vector(model: Model) -> NDArray[np.float64]:
 def row_data(row: Row) -> tuple[dict[int, float], float]:
     coefficients: dict[int, float] = {}
     rhs = -math.fsum(_accumulate(term, 1.0, coefficients) for term in row.terms)
+    # Each reference gets a key even when its coefficients cancel. This
+    # detects fixed rows without walking every expression a second time.
+    if not coefficients:
+        check_fixed_row(row)
     return coefficients, rhs
 
 
