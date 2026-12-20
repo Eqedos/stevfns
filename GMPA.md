@@ -62,6 +62,36 @@ Use a **new JSON name and export directory** on each run. Omit `--export`
 for timings alone. All generated files under `benchmark-results/` are
 ignored by Git.
 
+### Read an electricity price
+
+In `balances.csv`, filter to `resource = EL@0` and `time = 0`. In this
+sample, `EL` means electricity and location `0` is Singapore. Look up
+the location number in the scenario's `Location_Parameters.csv` for
+other countries. Use `resource_time = 0` in `flows.csv` to see which
+assets supplied or withdrew electricity at that time.
+
+The `dual` estimates how much the objective changes per additional unit
+withdrawn at that balance. For a small increase of 0.001 model units,
+multiply `dual` by 0.001 to estimate the change in billion USD.
+An extra withdrawal can cost zero when power is being curtailed.
+The objective already reflects the model's sampling and cost weights.
+Check those weights and the flow units before converting to USD/MWh.
+For a large change, solve the modified case again.
+
+To inspect the same row in Python, run
+`uv run --locked --extra screened python` from `stevfns` and paste
+
+```python
+import pandas as pd
+
+balances = pd.read_csv("benchmark-results/gmpa/four-tables/1/1/balances.csv")
+hour = balances.set_index(["resource", "time"]).loc[("EL@0", 0)]
+print(hour[["inflow", "outflow", "curtailment", "dual"]])
+print("Estimated cost change in billion USD", 0.001 * hour["dual"])
+```
+
+Type `exit()` to return to the terminal.
+
 ## 3. Compare with the original model
 
 The original solve can take considerably longer. Run it from the **GMPA
