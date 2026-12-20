@@ -193,6 +193,26 @@ to 1e-9. Use `optimize_s` to include the interior estimate, all HiGHS calls
 and the full optimality check. The `highs_s` field counts only time spent
 inside HiGHS, including unsuccessful trials.
 
+### Parallel CPU option
+
+On x86-64 Linux or Windows with Python 3.12 or newer you can use PARDISO
+for the interior estimate. The `pardiso` extra includes the screened
+backend and adds PyDiso and Intel MKL. SuperLU remains the default.
+Try the example below in Bash, using the same reference as above.
+
+```sh
+MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 KMP_BLOCKTIME=0 MKL_DYNAMIC=FALSE uv run --locked --extra pardiso python experiments/gmpa/benchmark.py "$source_dir" sample_collab_4 2C --timesteps 2400 --backend screened --factorization pardiso --defer-gc --repeat 1 --reference "$report/four-2400-source.json" --output "$report/four-2400-pardiso.json"
+```
+
+The report records the selected factorization, package versions and thread
+environment. Use the same thread settings, repeat count and `--defer-gc`
+choice for comparisons. Compare `total_s` for a fresh run and
+`series_wall_s` for a complete set of updates including replay and cleanup.
+The first update may also prepare a dual basis if the initial solve used
+certified prices directly. See the [backend notes](../../docs/backends.md#optional-parallel-cpu-factorization).
+
+### Export and replay
+
 Add `--export "$report/tables"` to the local command to write checked
 `states.csv`, `flows.csv`, `balances.csv` and `costs.csv` files. Choose a new
 directory separate from the JSON report and log. The first scenario in

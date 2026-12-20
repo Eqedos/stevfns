@@ -190,6 +190,7 @@ def check_series() -> None:
             timesteps=1200,
             scenarios=["7", "4"],
             backend=backend,
+            factorization="superlu",
             presolve="off",
             solver="choose",
             options={},
@@ -284,6 +285,8 @@ def run() -> None:
     backends = [st.SciPyBackend(), st.CVXPYBackend()]
     if find_spec("highspy"):
         backends.extend([TimedHighs(), st.ScreenedHighsBackend(min_columns=0)])
+        if find_spec("pydiso"):
+            backends.append(st.ScreenedHighsBackend(min_columns=0, factorization="pardiso"))
     for backend in backends:
         case = fixture()
         network, decisions = case.network()
