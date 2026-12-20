@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 from importlib import import_module
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
 
 if TYPE_CHECKING:
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csc_matrix, csr_matrix
 
 Vector = NDArray[np.float64]
 Mask = NDArray[np.bool_]
 Indices = NDArray[np.intp]
+Factorization = Literal["superlu", "pardiso"]
 
 
 def _triangle(matrix: csr_matrix, offset: int, size: int) -> tuple[Indices, Indices, Vector]:
@@ -42,10 +43,64 @@ def _triangle(matrix: csr_matrix, offset: int, size: int) -> tuple[Indices, Indi
     return np.concatenate(positions), np.concatenate(columns), np.concatenate(weights)
 
 
+class _Pardiso:
+    """Reuse symbolic analysis for one symmetric sparsity pattern."""
+
+    def __init__(self, pattern: csc_matrix) -> None:
+        from scipy import sparse
+
+        try:
+            self.module = import_module("pydiso.mkl_solver")
+        except ImportError as exc:
+            raise ImportError(
+                "PARDISO requires stevfns[pardiso] on x86-64 Linux or Windows "
+                "with Python 3.12+. Use factorization='superlu' on other platforms."
+            ) from exc
+        self.engine: Any = None
+        self.upper = upper = sparse.triu(pattern, format="csr")
+        upper.sort_indices()
+        self.scatter = upper.data - 1
+        self.row = np.repeat(np.arange(upper.shape[0], dtype=np.int32), np.diff(upper.indptr))
+        # A structural diagonal is always present and first in each upper row.
+        self.diagonal = self.scatter[upper.indptr[:-1]]
+
+    def factor(self, values: Vector) -> None:
+        """Rescale the diagonal every step as the barrier weights diverge."""
+        a = self.upper
+        self.scale: Vector = 1 / np.sqrt(np.maximum(1e-9, abs(values[self.diagonal])))
+        d = self.scale
+        a.data = values[self.scatter] * d[self.row] * d[a.indices]
+        module = self.module
+        try:
+            if self.engine is None:
+                # Nested dissection has already permuted both axes. Keep that
+                # order and factor the symmetric indefinite matrix D A D.
+                self.engine = module.MKLPardisoSolver(
+                    a,
+                    matrix_type=module.MatrixType.REAL_SYMMETRIC_INDEFINITE,
+                    fill_reducing_ordering=np.arange(len(d), dtype=np.int32),
+                    scaling=False,
+                    weighted_matching=False,
+                    bunch_kaufman_pivoting=False,
+                    pivoting_perturbation=13,
+                )
+            else:
+                self.engine.refactor(a)
+        except module.PardisoError as exc:
+            raise RuntimeError("PARDISO factorization failed") from exc
+
+    def solve(self, rhs: Vector) -> Vector:
+        try:
+            x: Vector = self.engine.solve(self.scale * rhs)
+        except self.module.PardisoError as exc:
+            raise RuntimeError("PARDISO solve failed") from exc
+        return self.scale * x
+
+
 class _Ordering:
     """Compute one nested dissection order and reuse the CSC scatter each step."""
 
-    def __init__(self, size: int, positions: Indices) -> None:
+    def __init__(self, size: int, positions: Indices, factorization: Factorization) -> None:
         from scipy import sparse
 
         col, row = np.divmod(positions, size)
@@ -77,8 +132,13 @@ class _Ordering:
         self.matrix = symmetric[order][:, order].tocsc()
         self.matrix.sort_indices()
         self.scatter = self.matrix.data - 1
+        self.pardiso = _Pardiso(self.matrix) if factorization == "pardiso" else None
 
     def factor(self, values: Vector, pivot: float) -> Any:
+        if self.pardiso is not None:
+            self.pardiso.factor(values)
+            return self.pardiso
+
         from scipy.sparse.linalg import splu
 
         self.matrix.data = values[self.scatter]
@@ -105,7 +165,13 @@ class NewtonSystem:
     elimination, including the effects of all rows, costs and links.
     """
 
-    def __init__(self, matrix: csr_matrix, free: Mask, equality: Mask) -> None:
+    def __init__(
+        self,
+        matrix: csr_matrix,
+        free: Mask,
+        equality: Mask,
+        factorization: Factorization = "superlu",
+    ) -> None:
         keep = free | (np.bincount(matrix.indices, minlength=len(free)) > 10)
         self.k = np.flatnonzero(keep)
         self.j = np.flatnonzero(~keep)
@@ -143,7 +209,7 @@ class NewtonSystem:
             ]
         )
         pattern, self.scatter = np.unique(positions, return_inverse=True)
-        self.ordering = _Ordering(size, pattern)
+        self.ordering = _Ordering(size, pattern, factorization)
         self.entries = np.empty(len(positions))
         start = size + coupling.nnz
         self.entries[size:start] = coupling.data

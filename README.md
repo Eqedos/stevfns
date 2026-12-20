@@ -98,6 +98,8 @@ require a compatible solver installed separately.
 
 For large continuous problems, try the [screened backend](docs/backends.md#screened-highs).
 It can also turn convex piecewise linear costs and limits into an equivalent LP.
+For parallel CPU factorization on x86-64 Linux or Windows with Python 3.12+,
+install `stevfns[pardiso]` and use `st.ScreenedHighsBackend(factorization="pardiso")`.
 The [order fulfilment example](examples/order_fulfillment.py) combines a tiered
 rate with an absolute deviation penalty and a one-day shipping delay.
 

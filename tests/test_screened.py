@@ -88,13 +88,109 @@ def test_rejected_guess_cannot_report_a_suboptimal_restricted_solution():
     net.add_process("expensive", cost=9 * x, outputs={"power": x})
     net.add_process("load", inputs={"power": 4})
     backend = st.ScreenedHighsBackend(min_columns=0)
-    omit_cheap = Estimate(np.array([0.0, 1.0]), np.array([0.0]), 2, 1)
+    # These prices exactly support the expensive restricted solution. They
+    # violate the reduced cost of the omitted cheap column on the full LP.
+    omit_cheap = Estimate(np.array([0.0, 1.0]), np.array([0.0]), 2, 1, np.array([9.0]))
     with patch("stevfns.backends.screened.estimate", return_value=omit_cheap):
         result = net.optimize(backend=backend)
     assert result.objective == pytest.approx(4)
     assert backend.last_run.method == "fallback"
     assert backend.last_run.native_solves > 1
     assert result.solution.solver == "highs"
+
+
+@pytest.mark.parametrize("price", [2.0, 3.0, np.nan])
+def test_only_certified_prices_can_defer_the_dual_solve(price):
+    demand = [2]
+    net = st.Network()
+    x = st.State("x", lower=1, upper=8)
+    net.add_process("source", cost=2 * x, outputs={"goods": x})
+    net.add_process("load", inputs={"goods": st.Parameter(lambda t, s: demand[0])})
+    # Trial prices include the artificial upper bound. The public solution
+    # retains the single original balance price.
+    hint = Estimate(np.ones(1), np.array([0.0, 2.0]), 2, 1, np.array([price, 0.0]))
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        first = net.optimize(backend=backend)
+    assert first.solution.duals == pytest.approx([2.0])
+    assert first.objective == pytest.approx(4)
+    assert backend.last_run.certificate.valid
+    assert backend.last_run.certified_estimate_prices is (price == 2.0)
+    assert backend.last_run.native_solves == (1 if price == 2 else 2)
+    demand[0] = 6
+    second = net.optimize(backend=backend)
+    assert second.objective == pytest.approx(12)
+    assert backend.last_run.method == "updated"
+    assert backend.last_run.native_solves == (2 if price == 2 else 1)
+    assert not backend.last_run.certified_estimate_prices
+    demand[0] = 9
+    with pytest.raises(st.OptimizationError, match="infeasible"):
+        net.optimize(backend=backend)
+    assert backend._session is None
+    assert first.objective == pytest.approx(4)
+
+
+def test_failed_basis_preparation_still_reoptimizes_the_updated_lp():
+    demand = [5]
+    network = dispatch(demand)
+    direct = network.optimize(backend=st.HighsBackend())
+    prices = np.array(direct.solution.duals)
+    hint = Estimate(np.ones(3), np.ones(len(prices)), 1, 3, prices)
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        first = network.optimize(backend=backend)
+    assert backend.last_run.certified_estimate_prices
+    demand[0] = 2
+    with patch("stevfns.backends.screened._Trials._minimize", return_value=None) as rejected:
+        second = network.optimize(backend=backend)
+    assert rejected.called
+    assert backend.last_run.method == "updated"
+    assert first.objective == pytest.approx(46)
+    assert second.objective == pytest.approx(23)
+    assert second.solution.duals[-1] == pytest.approx(3)
+
+
+def test_wider_retry_recovers_a_small_positive_column_before_fallback():
+    net = st.Network()
+    x = st.State("power")
+    net.add_process("source", cost=x, outputs={"power": x})
+    net.add_process("load", inputs={"power": 4})
+    hint = Estimate(np.array([1e-9]), np.zeros(1), 1, 1, np.ones(1))
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        result = net.optimize(backend=backend)
+    assert result.objective == pytest.approx(4)
+    assert backend.last_run.certified_estimate_prices
+    assert backend.last_run.method == "screened"
+
+
+def test_pardiso_prices_and_repeated_updates_match_direct_highs():
+    pytest.importorskip("pydiso")
+    demand = [5]
+    net = dispatch(demand)
+    backend = st.ScreenedHighsBackend(min_columns=0, factorization="pardiso")
+    for i, quantity in enumerate([5, 2, 7]):
+        demand[0] = quantity
+        result = net.optimize(backend=backend)
+        reference = net.optimize(backend=st.HighsBackend())
+        assert result.objective == pytest.approx(reference.objective)
+        assert result.solution.values == pytest.approx(reference.solution.values)
+        assert result.solution.duals == pytest.approx(reference.solution.duals, abs=1e-7)
+        assert backend.last_run.method == ("screened" if i == 0 else "updated")
+        if i == 0:
+            assert backend.last_run.certificate.valid
+            assert backend.last_run.native_solves == 1
+        else:
+            assert backend._session.h.getBasis().valid
+
+
+def test_pardiso_numerical_failure_uses_the_full_lp():
+    module = pytest.importorskip("pydiso.mkl_solver")
+    backend = st.ScreenedHighsBackend(min_columns=0, factorization="pardiso")
+    with patch.object(module, "MKLPardisoSolver", side_effect=module.PardisoError("singular")):
+        result = dispatch([5]).optimize(backend=backend)
+    assert result.objective == pytest.approx(46)
+    assert backend.last_run.method == "fallback"
 
 
 def test_infeasible_restriction_can_be_widened_without_losing_the_optimum():
@@ -129,6 +225,8 @@ def test_breakdown_and_infeasibility_cannot_reuse_failed_basis():
 def test_small_or_rowless_models_go_directly_to_highs_and_discrete_is_rejected():
     with pytest.raises(ValueError, match="min_columns"):
         st.ScreenedHighsBackend(min_columns=-1)
+    with pytest.raises(ValueError, match="factorization"):
+        st.ScreenedHighsBackend(factorization="unknown")
     default = st.ScreenedHighsBackend()
     assert dispatch([1]).optimize(backend=default).objective == pytest.approx(20)
     assert default.last_run.method == "direct"

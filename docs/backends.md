@@ -112,8 +112,9 @@ result contains the original decisions, expressions and row prices.
 Screening targets sparse LPs with at least `min_columns` connected
 decisions (default 25,000). Independent small problems and dense LPs go
 directly to HiGHS. The interior iteration proposes columns to keep and
-limits that may bind. HiGHS solves restricted primal and dual LPs. Before
-accepting them the backend checks every original LP row and bound, dual
+limits that may bind. HiGHS solves a restricted primal LP. If the estimated
+prices cannot certify this solution, HiGHS solves a restricted dual LP too.
+Before accepting a solution the backend checks every original LP row and bound, dual
 feasibility, the absolute primal-dual gap and the sum of absolute
 complementarity products. All four errors must be at most 1e-7 in the
 unscaled LP. On failure it solves the unrestricted LP with HiGHS.
@@ -127,3 +128,24 @@ failed (`fallback`), or an existing LP was reoptimized (`updated`).
 `last_run.certificate` describes a successful screen. Compare end-to-end
 times on your cases, since estimating a solution can cost more than a
 direct solve and a fallback pays for both.
+
+### Optional parallel CPU factorization
+
+The default factorization uses SciPy's SuperLU. On x86-64 Linux or Windows
+with Python 3.12 or newer, install `stevfns[pardiso]` or run
+`uv sync --locked --extra pardiso`. This extra downloads Intel MKL and
+PyDiso. Pass `st.ScreenedHighsBackend(factorization="pardiso")` to
+`network.optimize` to use PARDISO for the interior estimate. Start with
+`MKL_NUM_THREADS=4` and `OPENBLAS_NUM_THREADS=1` in the process environment.
+Compare several settings on the target machine. The library leaves global
+thread settings alone.
+
+PARDISO reuses the sparse analysis across iterations and rescales the
+system before each numerical factorization. The more accurate estimate
+can supply candidate prices. They must pass all four checks above and
+have dual infeasibility at most 1e-9. HiGHS still solves for the decisions.
+When prices pass immediately, the first compatible parameter update
+prepares the old dual basis and then solves the updated full LP. Include
+that work when measuring a series of scenarios. Check
+`backend.last_run.certified_estimate_prices` to see whether the estimate
+supplied the prices on the most recent solve.

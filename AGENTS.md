@@ -48,6 +48,10 @@
   original row, column and bound, including dual feasibility, objective gap
   and complementarity. Fall back to the full LP if certification fails.
   Run `uv run --locked --extra screened pytest` to exercise nested dissection.
+  Keep PARDISO optional and reuse its symbolic analysis only within a fixed
+  Newton pattern. Test both factorizations with `uv run --locked --extra
+  pardiso pytest` on x86-64 Linux or Windows with Python 3.12+. Always
+  reoptimize the full LP after preparing a basis for a parameter update.
 - Lift convex piecewise linear rules only in a direction where lowering
   the auxiliary variable preserves feasibility and cannot increase cost.
   Keep equality rows affine. Check the projected solution and objective

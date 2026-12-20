@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import platform
 import subprocess
 from collections.abc import Iterator
@@ -119,7 +120,9 @@ def measure(
         if fresh:
             backend: st.Backend
             if args.backend == "screened":
-                backend = st.ScreenedHighsBackend(log_file=args.options.get("log_file"))
+                backend = st.ScreenedHighsBackend(
+                    log_file=args.options.get("log_file"), factorization=args.factorization
+                )
             elif args.backend == "highs":
                 backend = TimedHighs(presolve=args.presolve, solver=args.solver, **args.options)
             else:
@@ -192,6 +195,11 @@ def main() -> None:
     parser.add_argument("scenarios", nargs="+")
     parser.add_argument("--timesteps", type=int, help="Resample a 600-step case")
     parser.add_argument("--backend", choices=("scipy", "highs", "screened"), default="scipy")
+    parser.add_argument(
+        "--factorization",
+        choices=("superlu", "pardiso"),
+        help="Sparse CPU factorization for --backend screened (default superlu)",
+    )
     parser.add_argument("--presolve", choices=("choose", "off", "on"), default="choose")
     parser.add_argument("--solver-log", type=Path, help="New file for HiGHS iteration logs")
     parser.add_argument(
@@ -220,10 +228,13 @@ def main() -> None:
         parser.error("Expected at least one run")
     if args.backend != "highs" and (args.presolve != "choose" or args.solver != "choose"):
         parser.error("Specifying a native algorithm or presolve requires --backend highs")
+    if args.backend != "screened" and args.factorization is not None:
+        parser.error("--factorization requires --backend screened")
     if args.backend == "scipy" and (args.solver_log or args.tight_primal or args.tight_dual):
         parser.error("Native solver options require --backend highs or screened")
     if args.backend == "screened":
         args.tight_primal = args.tight_dual = True
+        args.factorization = args.factorization or "superlu"
     if args.output.exists():
         parser.error("Use a new report file")
     if args.export is not None:
@@ -257,6 +268,13 @@ def main() -> None:
         packages.update(highs_packages())
     if args.backend == "screened":
         packages["pymetis"] = version("pymetis")
+    if args.factorization == "pardiso":
+        try:
+            packages.update({key: version(key) for key in ("mkl", "pydiso")})
+        except PackageNotFoundError:
+            parser.error(
+                "PARDISO requires --extra pardiso on x86-64 Linux or Windows, Python 3.12+"
+            )
     report = {
         "revision": revision(Path(__file__).parent),
         "source_revision": source,
@@ -266,6 +284,18 @@ def main() -> None:
         "timesteps": args.horizon,
         "case_files": manifest,
         "backend": args.backend,
+        "factorization": args.factorization,
+        "thread_environment": {
+            key: os.environ[key]
+            for key in (
+                "MKL_NUM_THREADS",
+                "OMP_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+                "MKL_DYNAMIC",
+                "KMP_BLOCKTIME",
+            )
+            if key in os.environ
+        },
         "presolve": args.presolve if args.backend == "highs" else None,
         "highs_solver": args.solver if args.backend == "highs" else None,
         "solver_logging": args.solver_log is not None,

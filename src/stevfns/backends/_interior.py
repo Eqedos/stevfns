@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from ._newton import Mask, NewtonSystem, Vector
+from ._newton import Factorization, Mask, NewtonSystem, Vector
 
 if TYPE_CHECKING:
     from scipy.sparse import csr_matrix
@@ -21,11 +21,12 @@ class Estimate:
     slacks: Vector
     iterations: int
     system_size: int
+    prices: Vector | None = None
 
 
 def _equilibrate(
     matrix: csr_matrix, rhs: Vector, cost: Vector
-) -> tuple[csr_matrix, Vector, Vector]:
+) -> tuple[csr_matrix, Vector, Vector, Vector]:
     """Apply six simultaneous infinity-norm row and column scaling passes."""
     scaled = matrix.copy()
     col = matrix.indices
@@ -45,7 +46,7 @@ def _equilibrate(
     r /= 10
     c *= 10
     scaled.data *= c[col] * r[row]
-    return scaled, rhs * r, cost * c
+    return scaled, rhs * r, cost * c, r
 
 
 def _step(x: Vector, dx: Vector) -> float:
@@ -129,7 +130,12 @@ def _start(values: Vector, unrestricted: Mask) -> Vector:
 
 
 def estimate(
-    matrix: csr_matrix, rhs: Vector, cost: Vector, free: Mask, equality: Mask
+    matrix: csr_matrix,
+    rhs: Vector,
+    cost: Vector,
+    free: Mask,
+    equality: Mask,
+    factorization: Factorization = "superlu",
 ) -> Estimate | None:
     """Propose an active set using the full continuous problem and both residuals.
 
@@ -138,9 +144,9 @@ def estimate(
     case the associated multiplier is unrestricted. The barrier is only a
     guide. Keep the best usable estimate if later steps become unstable.
     """
-    a, b, c = _equilibrate(matrix, rhs, cost)
+    a, b, c, row_scale = _equilibrate(matrix, rhs, cost)
     at = a.T.tocsr()
-    system = NewtonSystem(a, free, equality)
+    system = NewtonSystem(a, free, equality, factorization)
     system.factor((~free).astype(float), (~equality).astype(float), 1e-6)
     x, _ = system.solve(np.zeros_like(c), b)
     w = -system.solve(c, np.zeros_like(b))[1]
@@ -151,6 +157,7 @@ def estimate(
     count = int(np.count_nonzero(~free) + np.count_nonzero(~equality))
     best = None
     score = np.inf
+    goal = 1e-8 if factorization == "pardiso" else 1e-5
     for iteration in range(160):
         rd, rp = c + at @ w - z, b - a @ x - s
         gap = float(x @ z + w @ s)
@@ -161,9 +168,13 @@ def estimate(
         if merit < min(score, 0.1):
             score = merit
             best = Estimate(
-                x / (z + free), s / np.where(equality, 1.0, w), iteration, system.size
+                x / (z + free),
+                s / np.where(equality, 1.0, w),
+                iteration,
+                system.size,
+                w * row_scale if factorization == "pardiso" else None,
             )
-            if merit <= 1e-5:
+            if merit <= goal:
                 break
         if best is not None and (iteration - best.iterations > 6 or merit > score * 100):
             break

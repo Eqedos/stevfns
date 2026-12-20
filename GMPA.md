@@ -85,6 +85,44 @@ These flags match the screened backend's solver tolerances of `1e-9`.
 Keep the original run separate and report a speedup only if the comparison
 passes.
 
+### Optional faster CPU solve
+
+On x86-64 Linux or Windows with Python 3.12 or newer, try PARDISO for
+the estimate. It adds a large Intel MKL download on the first run.
+The regular command above works without MKL. Neither command needs a GPU.
+
+Start with four MKL threads. In a **Bash** terminal in `stevfns`, run
+
+```sh
+export MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 KMP_BLOCKTIME=0 MKL_DYNAMIC=FALSE
+```
+
+In **PowerShell**, set the same options with
+
+```powershell
+$env:MKL_NUM_THREADS = "4"
+$env:OPENBLAS_NUM_THREADS = "1"
+$env:OMP_NUM_THREADS = "1"
+$env:KMP_BLOCKTIME = "0"
+$env:MKL_DYNAMIC = "FALSE"
+```
+
+Then run this command in the same terminal. It uses the reference file
+from step 3. If you used the tighter tolerances, substitute that report.
+
+```sh
+uv run --locked --extra pardiso python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_collab_4 2C --timesteps 600 --backend screened --factorization pardiso --defer-gc --repeat 1 --reference benchmark-results/gmpa/four-original.json --output benchmark-results/gmpa/four-parallel.json
+```
+
+Compare `total_s` with the checked run above. Run one benchmark at a time.
+If other work is keeping the CPU busy, try one or two MKL threads.
+If you need the output tables,
+add `--export benchmark-results/gmpa/four-parallel-tables`. The JSON records
+the selected factorization and thread settings. `screening.certified_estimate_prices`
+means the proposed prices passed all checks against the original LP.
+HiGHS still solves for the decisions. Close the terminal to clear the
+thread settings.
+
 ## 4. Change the case or horizon
 
 - **More time steps** — For the supplied 25-year samples, use 600, 1200
