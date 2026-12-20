@@ -3,6 +3,7 @@
 from .backends.cvxpy import CVXPYBackend
 from .backends.highs import HighsBackend
 from .backends.scipy import SciPyBackend
+from .backends.screened import ScreenedHighsBackend
 from .components import Arrow, Process, Resource, schedule
 from .expressions import Expr, Parameter, State, Time, maximum, sqrt
 from .model import Model
@@ -27,6 +28,7 @@ __all__ = [
     "Resource",
     "Result",
     "SciPyBackend",
+    "ScreenedHighsBackend",
     "Solution",
     "State",
     "Time",

@@ -44,5 +44,9 @@
   optimal solutions. Network.optimize independently checks primal feasibility.
   Retain a native HiGHS basis only across compatible continuous LPs. Rebuild
   on matrix or layout changes and discard failed updates.
+- Treat interior estimates as hints. Check screened solutions against every
+  original row, column and bound, including dual feasibility, objective gap
+  and complementarity. Fall back to the full LP if certification fails.
+  Run `uv run --locked --extra screened pytest` to exercise nested dissection.
 - Group repeated CVXPY expressions by tree structure and constant sign. Test
   that grouped rows restore original dual ordering and preserve integer masks.

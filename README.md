@@ -83,6 +83,7 @@ schedule intact.
 | `n.optimize()` | CVXPY with Clarabel for continuous convex models, or SciPy/HiGHS for mixed-integer linear models |
 | `n.optimize(backend=st.SciPyBackend())` | Sparse LPs and MILPs sent directly to HiGHS |
 | `n.optimize(backend=st.HighsBackend())` | Continuous LPs with repeated updates. Install `stevfns[highs]` and reuse the same backend instance |
+| `n.optimize(backend=st.ScreenedHighsBackend())` | Experimental CPU acceleration for large sparse continuous LPs. Install `stevfns[screened]`. Check `backend.last_run` to see which method ran |
 | `n.optimize(backend=st.CVXPYBackend("CLARABEL", max_iter=300))` | Selecting an installed CVXPY solver and passing solver options |
 
 Convex costs can include squares, absolute values and maxima. A resource
