@@ -38,11 +38,16 @@ def main() -> None:
     parser.add_argument(
         "--tight-primal", action="store_true", help="Set HiGHS primal tolerance to 1e-9"
     )
+    parser.add_argument(
+        "--tight-dual", action="store_true", help="Set HiGHS dual tolerance to 1e-9"
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Use a new output path")
-    options = highs_options(args.solver_log, args.output, tight_primal=args.tight_primal)
+    options = highs_options(
+        args.solver_log, args.output, tight_primal=args.tight_primal, tight_dual=args.tight_dual
+    )
     root = Path.cwd()
     try:
         path = case_folder(root, args.case)
@@ -57,6 +62,7 @@ def main() -> None:
         "case_files": manifest,
         "solver_logging": args.solver_log is not None,
         "primal_feasibility_tolerance": options.get("primal_feasibility_tolerance"),
+        "dual_feasibility_tolerance": options.get("dual_feasibility_tolerance"),
         "python": platform.python_version(),
         "packages": {
             key: version(key) for key in ("scipy", "numpy", "pandas", "cvxpy", "highspy")

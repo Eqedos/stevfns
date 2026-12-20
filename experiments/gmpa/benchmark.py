@@ -136,8 +136,14 @@ def measure(
         end = perf_counter()
         violation, difference = case.audit(result, decisions)
         audited = perf_counter()
-        if scenario in targets and not abs(objective - targets[scenario]) < 1e-6:
-            raise RuntimeError(f"{scenario} differs from the independent GMPA solve")
+        if scenario in targets:
+            delta = abs(objective - targets[scenario])
+            if not delta < 1e-6:
+                raise RuntimeError(
+                    f"{scenario} differs from the independent GMPA solve by {delta:.6g} "
+                    f"(local {objective:.12g}, reference {targets[scenario]:.12g}, "
+                    "required difference < 1e-6). Check the inputs and solver tolerances."
+                )
         model = result.model
         data = {
             "scenario": scenario,
@@ -192,6 +198,9 @@ def main() -> None:
         "--tight-primal", action="store_true", help="Set HiGHS primal tolerance to 1e-9"
     )
     parser.add_argument(
+        "--tight-dual", action="store_true", help="Set HiGHS dual tolerance to 1e-9"
+    )
+    parser.add_argument(
         "--solver", choices=("choose", "simplex", "ipm", "hipo"), default="choose"
     )
     parser.add_argument("--fresh", action="store_true", help="Rebuild for every scenario")
@@ -211,10 +220,10 @@ def main() -> None:
         parser.error("Expected at least one run")
     if args.backend != "highs" and (args.presolve != "choose" or args.solver != "choose"):
         parser.error("Specifying a native algorithm or presolve requires --backend highs")
-    if args.backend == "scipy" and (args.solver_log or args.tight_primal):
+    if args.backend == "scipy" and (args.solver_log or args.tight_primal or args.tight_dual):
         parser.error("Native solver options require --backend highs or screened")
     if args.backend == "screened":
-        args.tight_primal = True
+        args.tight_primal = args.tight_dual = True
     if args.output.exists():
         parser.error("Use a new report file")
     if args.export is not None:
@@ -230,7 +239,10 @@ def main() -> None:
     source = revision(args.repository)
     try:
         args.options = highs_options(
-            args.solver_log, args.output, tight_primal=args.tight_primal
+            args.solver_log,
+            args.output,
+            tight_primal=args.tight_primal,
+            tight_dual=args.tight_dual,
         )
         folder = case_folder(args.repository, args.case)
         manifest = input_manifest(folder, args.scenarios)
@@ -258,6 +270,7 @@ def main() -> None:
         "highs_solver": args.solver if args.backend == "highs" else None,
         "solver_logging": args.solver_log is not None,
         "primal_feasibility_tolerance": args.options.get("primal_feasibility_tolerance"),
+        "dual_feasibility_tolerance": args.options.get("dual_feasibility_tolerance"),
         "fresh": args.fresh,
         "defer_gc": args.defer_gc,
         "runs": [],

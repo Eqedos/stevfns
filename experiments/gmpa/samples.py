@@ -46,12 +46,14 @@ def input_manifest(case: Path, scenarios: list[str]) -> dict[str, str]:
 
 
 def highs_options(
-    path: Path | None, output: Path, *, tight_primal: bool = False
+    path: Path | None, output: Path, *, tight_primal: bool = False, tight_dual: bool = False
 ) -> dict[str, str | bool | float]:
     """Set optional native controls without changing any independent checks."""
     options: dict[str, str | bool | float] = {}
     if tight_primal:
         options["primal_feasibility_tolerance"] = 1e-9
+    if tight_dual:
+        options["dual_feasibility_tolerance"] = 1e-9
     if path is not None:
         if path.exists() or path.resolve() == output.resolve():
             raise ValueError("Use a new solver log path distinct from the JSON report")

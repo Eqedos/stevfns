@@ -166,6 +166,11 @@ If HiGHS reports optimality but the independent balance check fails,
 rerun both commands with `--tight-primal` and new report paths. This sets
 HiGHS' primal feasibility tolerance to 1e-9. Keep these measurements
 separate from the defaults. The original acceptance checks stay in force.
+If the source objective misses the threshold on otherwise matching inputs,
+run the original model again with `--tight-primal --tight-dual` to set both
+feasibility tolerances to 1e-9. Use the new reference with the screened
+backend or set the same flags on the direct HiGHS run. The JSON records
+each explicit tolerance. A null value means the solver used its default.
 Add `--backend highs` to use the optional direct HiGHS adapter across
 successive budgets with the same network. Use `uv run --locked --extra highs`
 for that command. The default SciPy backend starts a fresh LP each time.

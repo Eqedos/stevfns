@@ -156,10 +156,12 @@ def check_logging(folder: Path) -> None:
     assert highs_options(None, output) == {}
     tight = highs_options(None, output, tight_primal=True)
     assert tight == {"primal_feasibility_tolerance": 1e-9}
+    dual = highs_options(None, output, tight_dual=True)
+    assert dual == {"dual_feasibility_tolerance": 1e-9}
     with np.testing.assert_raises(ValueError):
         highs_options(output, output)
-    options = highs_options(path, output, tight_primal=True)
-    assert options.items() >= tight.items()
+    options = highs_options(path, output, tight_primal=True, tight_dual=True)
+    assert options.items() >= (tight | dual).items()
     if find_spec("highspy"):
         network, _ = fixture().network()
         result = network.optimize(backend=TimedHighs(**options))
