@@ -27,6 +27,11 @@ dependencies = [
 [project.optional-dependencies]
 highs = ["highspy>=1.12,<2"]
 screened = ["highspy>=1.12,<2", "pymetis>=2025.2.2"]
+pardiso = [
+    "highspy>=1.12,<2",
+    "pymetis>=2025.2.2",
+    "pydiso>=0.3.1,<0.4; python_version >= '3.12' and ((sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64'))",
+]
 
 [dependency-groups]
 dev = [

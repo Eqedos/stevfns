@@ -1,6 +1,7 @@
 """The reduced system must solve the full LP's regularized Newton equations."""
 
 from importlib.util import find_spec
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -9,9 +10,17 @@ from scipy.sparse import csr_matrix
 from stevfns.backends._interior import estimate
 from stevfns.backends._newton import NewtonSystem
 
+FACTORIZATIONS = [
+    "superlu",
+    pytest.param(
+        "pardiso",
+        marks=pytest.mark.skipif(find_spec("pydiso") is None, reason="Optional PARDISO"),
+    ),
+]
 
-def check_directions(a, free, equality):
-    system = NewtonSystem(csr_matrix(a), free, equality)
+
+def check_directions(a, free, equality, factorization):
+    system = NewtonSystem(csr_matrix(a), free, equality, factorization)
     m, n = a.shape
     random = np.random.default_rng(123)
     for _ in range(3):
@@ -28,7 +37,8 @@ def check_directions(a, free, equality):
     return system
 
 
-def test_eliminate_one_limit_per_short_column_with_signed_coefficients():
+@pytest.mark.parametrize("factorization", FACTORIZATIONS)
+def test_eliminate_one_limit_per_short_column_with_signed_coefficients(factorization):
     matrix = np.array(
         [
             [2.0, 0, 0, -3],
@@ -41,19 +51,21 @@ def test_eliminate_one_limit_per_short_column_with_signed_coefficients():
     )
     free = np.array([False, False, False, True])
     eq = np.array([False, False, False, True, True, False])
-    reduced = check_directions(matrix, free, eq)
+    reduced = check_directions(matrix, free, eq, factorization)
     assert reduced.size == 5
     np.testing.assert_array_equal(reduced.pairs, [0, 2])
 
 
 @pytest.mark.parametrize("unrestricted", [True, False])
-def test_unpaired_columns_and_equality_rows(unrestricted):
+@pytest.mark.parametrize("factorization", FACTORIZATIONS)
+def test_unpaired_columns_and_equality_rows(unrestricted, factorization):
     a = np.array([[1.0, 3], [-2, 1]])
-    check_directions(a, np.full(2, unrestricted), np.ones(2, dtype=bool))
+    check_directions(a, np.full(2, unrestricted), np.ones(2, dtype=bool), factorization)
 
 
 @pytest.mark.skipif(find_spec("pymetis") is None, reason="Optional nested dissection")
-def test_sparse_ordering_retains_dense_columns_and_structural_zeros():
+@pytest.mark.parametrize("factorization", FACTORIZATIONS)
+def test_sparse_ordering_retains_dense_columns_and_structural_zeros(factorization):
     n = 80
     a = np.block(
         [
@@ -62,7 +74,7 @@ def test_sparse_ordering_retains_dense_columns_and_structural_zeros():
             [np.eye(n), np.zeros((n, 1))],
         ]
     )
-    system = check_directions(a, np.zeros(n + 1, bool), np.zeros(3 * n, bool))
+    system = check_directions(a, np.zeros(n + 1, bool), np.zeros(3 * n, bool), factorization)
     assert system.size == 2 * n + 1
 
 
@@ -75,3 +87,14 @@ def test_interior_estimate_separates_active_and_unused_capacity():
     assert hint is not None
     assert hint.variables[0] > hint.variables[1]
     assert hint.slacks[0] < hint.slacks[1]
+
+
+def test_pardiso_import_is_optional_and_local_to_its_factorization():
+    matrix = csr_matrix([[2.0]])
+    mask = np.zeros(1, dtype=bool)
+    with patch("stevfns.backends._newton.import_module", side_effect=ImportError) as load:
+        NewtonSystem(matrix, mask, mask)
+        load.assert_not_called()
+        with pytest.raises(ImportError, match=r"stevfns\[pardiso\]"):
+            NewtonSystem(matrix, mask, mask, "pardiso")
+        load.assert_called_once_with("pydiso.mkl_solver")
