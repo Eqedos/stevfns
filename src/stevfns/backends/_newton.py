@@ -46,7 +46,7 @@ def _triangle(matrix: csr_matrix, offset: int, size: int) -> tuple[Indices, Indi
 class _Pardiso:
     """Reuse symbolic analysis for one symmetric sparsity pattern."""
 
-    def __init__(self, pattern: csc_matrix) -> None:
+    def __init__(self, pattern: csc_matrix, *, native_ordering: bool) -> None:
         from scipy import sparse
 
         try:
@@ -57,6 +57,7 @@ class _Pardiso:
                 "with Python 3.12+. Use factorization='superlu' on other platforms."
             ) from exc
         self.engine: Any = None
+        self.native_ordering = native_ordering
         self.upper = upper = sparse.triu(pattern, format="csr")
         upper.sort_indices()
         self.scatter = upper.data - 1
@@ -73,12 +74,17 @@ class _Pardiso:
         module = self.module
         try:
             if self.engine is None:
-                # Nested dissection has already permuted both axes. Keep that
-                # order and factor the symmetric indefinite matrix D A D.
+                # Keep an external permutation when available. Otherwise
+                # PARDISO orders the pattern during the first analysis.
+                ordering = (
+                    module.FillReducingOrdering.NESTED_DISSECTION
+                    if self.native_ordering
+                    else np.arange(len(d), dtype=np.int32)
+                )
                 self.engine = module.MKLPardisoSolver(
                     a,
                     matrix_type=module.MatrixType.REAL_SYMMETRIC_INDEFINITE,
-                    fill_reducing_ordering=np.arange(len(d), dtype=np.int32),
+                    fill_reducing_ordering=ordering,
                     scaling=False,
                     weighted_matching=False,
                     bunch_kaufman_pivoting=False,
@@ -97,8 +103,50 @@ class _Pardiso:
         return self.scale * x
 
 
+def _minimum_degree(graph: csr_matrix) -> Indices:
+    """Order a sparsity graph once with SciPy when PyMetis is unavailable."""
+    from scipy.sparse.linalg import splu
+
+    # Keep high-degree vertices until last to limit fill between local blocks.
+    degree = np.diff(graph.indptr)
+    hubs = degree > max(np.sqrt(len(degree)), degree.mean())
+    local, high = np.flatnonzero(~hubs), np.flatnonzero(hubs)
+    # SuperLU exposes its ordering through a factorization. Use I plus the
+    # graph Laplacian so this analysis is independent of numerical pivots
+    # and cancellation in the Newton matrix. Discard the factors immediately.
+    local_graph = graph[local][:, local].astype(float).tocsc()
+    local_graph.data.fill(-1.0)
+    local_graph.setdiag(1 + np.diff(local_graph.indptr))
+    lu = splu(
+        local_graph,
+        permc_spec="MMD_AT_PLUS_A",
+        diag_pivot_thresh=0.0,
+        options={"SymmetricMode": True},
+    )
+    return np.concatenate((local[np.argsort(lu.perm_c)], high[np.argsort(degree[high])]))
+
+
+def _external_order(pattern: csc_matrix, factorization: Factorization) -> Indices | None:
+    """None lets PARDISO compute its own nested dissection order."""
+    size = pattern.shape[0]
+    if size <= 128:
+        return np.arange(size, dtype=np.intp)
+    graph = pattern.tocsr(copy=True)
+    graph.setdiag(0)
+    graph.eliminate_zeros()
+    graph.sort_indices()
+    try:
+        metis = import_module("pymetis")
+    except ImportError:
+        return None if factorization == "pardiso" else _minimum_degree(graph)
+    dtype = metis.zero_copy_dtype()
+    adjacency = metis.CSRAdjacency(graph.indptr.astype(dtype), graph.indices.astype(dtype))
+    order = metis.nested_dissection(adjacency, options=metis.Options(seed=42, nseps=2))[0]
+    return np.asarray(order, dtype=np.intp)
+
+
 class _Ordering:
-    """Compute one nested dissection order and reuse the CSC scatter each step."""
+    """Compute a fill-reducing order once and reuse the CSC scatter each step."""
 
     def __init__(self, size: int, positions: Indices, factorization: Factorization) -> None:
         from scipy import sparse
@@ -109,30 +157,18 @@ class _Ordering:
         ids = np.arange(1, len(col) + 1, dtype=np.intp)
         upper = sparse.csc_matrix((ids, (row, col)), shape=(size, size))
         symmetric = upper + sparse.triu(upper, k=1).T
-        if size <= 128:
-            order = np.arange(size)
-        else:
-            try:
-                metis = import_module("pymetis")
-            except ImportError as exc:
-                raise ImportError("Install stevfns[screened] for nested dissection") from exc
-            graph = symmetric.tocsr()
-            graph.setdiag(0)
-            graph.eliminate_zeros()
-            graph.sort_indices()
-            dtype = metis.zero_copy_dtype()
-            adjacency = metis.CSRAdjacency(
-                graph.indptr.astype(dtype), graph.indices.astype(dtype)
-            )
-            order = np.asarray(
-                metis.nested_dissection(adjacency, options=metis.Options(seed=42, nseps=2))[0]
-            )
+        permutation = _external_order(symmetric, factorization)
+        order = np.arange(size) if permutation is None else permutation
         self.order = order
         self.inverse = np.argsort(order)
         self.matrix = symmetric[order][:, order].tocsc()
         self.matrix.sort_indices()
         self.scatter = self.matrix.data - 1
-        self.pardiso = _Pardiso(self.matrix) if factorization == "pardiso" else None
+        self.pardiso = (
+            _Pardiso(self.matrix, native_ordering=permutation is None)
+            if factorization == "pardiso"
+            else None
+        )
 
     def factor(self, values: Vector, pivot: float) -> Any:
         if self.pardiso is not None:
