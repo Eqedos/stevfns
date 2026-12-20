@@ -126,7 +126,7 @@ def test_breakdown_and_infeasibility_cannot_reuse_failed_basis():
     assert backend.last_run.method == "screened"
 
 
-def test_small_or_bounded_models_go_directly_to_highs_and_discrete_is_rejected():
+def test_small_or_rowless_models_go_directly_to_highs_and_discrete_is_rejected():
     with pytest.raises(ValueError, match="min_columns"):
         st.ScreenedHighsBackend(min_columns=-1)
     default = st.ScreenedHighsBackend()
@@ -141,3 +141,86 @@ def test_small_or_bounded_models_go_directly_to_highs_and_discrete_is_rejected()
     net.add_process("discrete", cost=st.State("count", kind="integer"))
     with pytest.raises(st.UnsupportedModelError, match="continuous"):
         net.optimize(backend=backend)
+
+
+def test_signed_bounds_recover_values_prices_and_update_basis():
+    data = {"price": 2.0, "load": 9.25}
+    lot = st.State("lot", lower=-2, upper=5)
+    returns = st.State("returns", lower=-math.inf, upper=-1)
+    contract = st.State("contract", lower=1.25, upper=1.25)
+    spot = st.State("spot", lower=-3)
+    shipped = st.State("shipped", lower=-math.inf)
+    net = st.Network()
+    net.add_process(
+        "market",
+        cost=st.Parameter(lambda t, s: data["price"]) * lot - returns + contract + 6 * spot,
+        outputs={"goods": lot + returns + contract + spot},
+    )
+    net.add_process(
+        "delivery",
+        cost=shipped,
+        inputs={"goods": shipped},
+        outputs={"order": st.Arrow(shipped, 2)},
+    )
+    net.add_process(
+        "customer", inputs={"order": st.Parameter(lambda t, s: data["load"])}, times=[2]
+    )
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    first = net.optimize(backend=backend)
+    assert backend.last_run.method == "screened"
+    assert backend.last_run.certificate.valid
+    assert backend._session.h.getBasis().valid
+    assert first.solution.values == pytest.approx([5, -1, 1.25, 4, 9.25])
+    assert first.solution.duals == pytest.approx([6, 7])
+    for solver in [st.HighsBackend(), st.SciPyBackend(), st.CVXPYBackend()]:
+        other = net.optimize(backend=solver)
+        assert first.objective == pytest.approx(other.objective, abs=1e-6)
+        assert first.solution.values == pytest.approx(other.solution.values, abs=1e-6)
+    lp = assemble(first.model)
+    x, w = np.array(first.solution.values), np.array(first.solution.duals)
+    for i in [0, 1, 2]:
+        wrong = x.copy()
+        wrong[i] += 0.25
+        wrong[3] -= 0.25
+        assert _certificate(lp, wrong, w).primal >= 0.25
+    wrong_price = lp.cost.copy()
+    wrong_price[1] = 7
+    assert _certificate(replace(lp, cost=wrong_price), x, w).dual >= 1
+    wrong_price = lp.cost.copy()
+    wrong_price[0] = 8
+    assert _certificate(replace(lp, cost=wrong_price), x, w).complementarity >= 14
+    data.update(price=8, load=6.25)
+    second = net.optimize(backend=backend)
+    assert backend.last_run.method == "updated"
+    assert second.solution.values == pytest.approx([-2, -1, 1.25, 8, 6.25])
+    assert second.objective == pytest.approx(net.optimize(backend=st.HighsBackend()).objective)
+    assert first.solution.values == pytest.approx(x)
+
+
+def test_bounded_shared_decision_with_unequal_scenario_weights():
+    net = st.Network(scenarios={"slow": 0.75, "busy": 0.25})
+    machines = st.State("capacity", lower=1, upper=6, shared=True)
+    net.add_process("factory", outputs={"items": machines}, cost=machines + 4)
+    net.set_balance("items", "curtail")
+    net.add_process(
+        "order", inputs={"items": st.Parameter(lambda t, s: 5 if s == "busy" else 2)}
+    )
+    solver = st.ScreenedHighsBackend(min_columns=0)
+    result = net.optimize(backend=solver)
+    assert solver.last_run.method == "screened"
+    assert result.solution.values == pytest.approx([5])
+    assert result.solution.duals == pytest.approx([0, 1])
+    assert result.objective == pytest.approx(9)
+
+
+def test_fixed_only_is_solved_directly_and_bounded_infeasibility_is_preserved():
+    net = st.Network()
+    net.add_process("stock", outputs={"units": st.State("q", lower=1, upper=1)})
+    net.add_process("demand", inputs={"units": 1})
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    assert net.optimize(backend=backend).objective == pytest.approx(0)
+    assert backend.last_run.method == "direct"
+    net.add_process("more", inputs={"units": st.State("need", lower=1, upper=3)})
+    with pytest.raises(st.OptimizationError, match="infeasible"):
+        net.optimize(backend=backend)
+    assert backend._session is None

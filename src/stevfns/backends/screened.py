@@ -12,7 +12,7 @@ from stevfns.solution import Solution
 
 from ._interior import Estimate, estimate
 from ._linear import LinearProgram
-from ._newton import Mask, Vector
+from ._newton import Indices, Mask, Vector
 from .highs import HighsBackend, _Session
 
 if TYPE_CHECKING:
@@ -54,24 +54,80 @@ def _certificate(lp: LinearProgram, x: Vector, w: Vector) -> Certificate:
     """Check every column and row, including omitted variables and zero prices.
 
     For the library's residual convention, s = b - Ax and r = c + Aᵀw.
-    Weak duality gives the lower bound -bᵀw for any feasible price vector.
+    Weak duality gives -bᵀw + min rᵀx over the original variable bounds.
     The absolute products catch cancellations in the signed objective gap.
     """
     s = lp.rhs - lp.matrix @ x
     r = lp.cost + lp.matrix.T @ w
-    free = np.isneginf(lp.bounds[:, 0])
     if not all(np.isfinite(v).all() for v in (x, w, s, r)):
         return Certificate(np.inf, np.inf, np.inf, np.inf)
+
+    lower, upper = lp.bounds.T
+    no_lower, no_upper = np.isneginf(lower), np.isposinf(upper)
+    # Pick the bound that minimizes reduced cost. With a missing bound,
+    # explicitly check the required sign, including both signs on free x.
+    value = np.where(((r >= 0) & ~no_lower) | no_upper, lower, upper)
+    value = np.where(np.isfinite(value), value, 0.0)
 
     def worst(values: Vector) -> float:
         return float(np.max(values, initial=0.0))
 
     return Certificate(
-        primal=max(worst(-x[~free]), worst(-s), worst(abs(s[lp.equalities]))),
-        dual=max(worst(-w[lp.inequalities]), worst(-r), worst(abs(r[free]))),
-        gap=abs(float(lp.cost @ x + lp.rhs @ w)),
-        complementarity=float(abs(x * r).sum() + abs(s * w).sum()),
+        primal=max(worst(lower - x), worst(x - upper), worst(-s), worst(abs(s[lp.equalities]))),
+        dual=max(worst(-w[lp.inequalities]), worst(-r[no_upper]), worst(r[no_lower])),
+        gap=abs(float(lp.cost @ x + lp.rhs @ w - r @ value)),
+        complementarity=float(abs((x - value) * r).sum() + abs(s * w).sum()),
     )
+
+
+class _StandardForm:
+    """For trials only, write x = offset + sign * v with v nonnegative or free."""
+
+    def __init__(self, lp: LinearProgram) -> None:
+        a = lp.matrix
+        b, c = lp.rhs, lp.cost
+        lower, upper = lp.bounds.astype(float, copy=False).T
+        has_lower, has_upper = np.isfinite(lower), np.isfinite(upper)
+        self.offset: Vector | None = None
+        self.caps: Indices = np.empty(0, dtype=np.intp)
+        if has_upper.any() or np.any(has_lower & (lower != 0)):
+            from scipy import sparse
+
+            # Fixed columns contribute constants to the objective and RHS.
+            self.offset = np.where(has_lower, lower, np.where(has_upper, upper, 0.0))
+            self.columns = j = np.flatnonzero(lower != upper)
+            self.sign = np.where(has_upper[j] & ~has_lower[j], -1.0, 1.0)
+            b = b - a @ self.offset
+            c = c[j] * self.sign
+            a = a[:, j]
+            a.data *= self.sign[a.indices]
+            # Reflect upper-only variables. Two finite bounds need one
+            # additional row in v. The original LP never sees these rows.
+            indices = np.flatnonzero(has_upper[j] & has_lower[j])
+            self.caps = caps = j[indices]
+            if len(caps):
+                rows = np.arange(len(caps))
+                limits = sparse.csr_matrix(
+                    (np.ones(len(caps)), (rows, indices)), shape=(len(caps), len(j))
+                )
+                a = sparse.vstack((a, limits), format="csr")
+                b = np.concatenate((b, upper[caps] - lower[caps]))
+            self.free = ~(has_upper[j] | has_lower[j])
+        else:
+            self.free = ~has_lower
+        if np.any(a.data == 0):
+            a = a.copy()
+            a.eliminate_zeros()
+        self.a, self.b, self.c = a, b, c
+        self.equality = np.zeros(len(b), dtype=bool)
+        self.equality[lp.equalities] = True
+
+    def recover(self, values: Vector) -> Vector:
+        if self.offset is None:
+            return values
+        x = self.offset.copy()
+        x[self.columns] += self.sign * values
+        return x
 
 
 class _Trials:
@@ -82,13 +138,6 @@ class _Trials:
         self.hs = session._hs
         self.options = options
         self.lp = session.lp
-        self.a = self.lp.matrix
-        if np.any(self.a.data == 0):
-            self.a = self.a.copy()
-            self.a.eliminate_zeros()
-        self.equality = np.zeros(len(self.lp.rhs), dtype=bool)
-        self.equality[self.lp.equalities] = True
-        self.free = np.isneginf(self.lp.bounds[:, 0])
         self.elapsed = 0.0
         self.solves = 0
         self.columns = 0
@@ -127,7 +176,7 @@ class _Trials:
         self.basis = h.getBasis()
         return np.asarray(result.col_value) if result.value_valid else None
 
-    def _seed_update(self, active: Mask) -> None:
+    def _seed_update(self, form: _StandardForm, active: Mask) -> None:
         """Translate the final dual basis into a starting basis of the full LP.
 
         A nonbasic dual row corresponds to a basic primal column. A basic
@@ -139,55 +188,69 @@ class _Trials:
             return
         state = self.hs.HighsBasisStatus
         basis = self.hs.HighsBasis()
-        basis.col_status = [
+        cols = [
             state.kBasic if status != state.kBasic else (state.kZero if free else state.kLower)
-            for status, free in zip(self.basis.row_status, self.free, strict=True)
+            for status, free in zip(self.basis.row_status, form.free, strict=True)
         ]
-        rows = [state.kBasic] * len(active)
+        if form.offset is not None:
+            original = [state.kLower] * len(self.lp.cost)
+            for j, sign, value in zip(form.columns, form.sign, cols, strict=True):
+                original[j] = state.kUpper if sign < 0 and value == state.kLower else value
+            cols = original
+        rows = [state.kBasic] * len(self.lp.rhs)
         for index, status in zip(np.flatnonzero(active), self.basis.col_status, strict=True):
-            if status == state.kBasic:
+            if status != state.kBasic:
+                continue
+            if index < len(rows):
                 rows[index] = state.kUpper
+            else:
+                column = form.caps[int(index) - len(rows)]
+                if cols[column] != state.kBasic:
+                    return
+                cols[column] = state.kUpper
+        basis.col_status = cols
         basis.row_status = rows
         if self.original.setBasis(basis) != self.hs.HighsStatus.kOk:
             self.original.setBasis()
 
-    def solve(self, hint: Estimate) -> tuple[Solution, Certificate] | None:
-        lp = self.lp
+    def solve(self, form: _StandardForm, hint: Estimate) -> tuple[Solution, Certificate] | None:
+        a, b, c = form.a, form.b, form.c
+        lower = np.where(form.free, -np.inf, 0.0)
         # Widen the restricted feasible region on retries. These guesses never
         # change the original LP or its native fallback session.
         for threshold in (1e-5, 1e-6, 1e-7):
-            keep = self.free | (hint.variables > threshold)
-            binding = self.equality | (hint.slacks < threshold)
+            keep = form.free | (hint.variables > threshold)
+            binding = form.equality | (hint.slacks < threshold)
             self.columns = int(keep.sum())
-            values = self._minimize(
-                self.a[:, keep], lp.cost[keep], lp.bounds[keep, 0], lp.rhs, binding
-            )
+            values = self._minimize(a[:, keep], c[keep], lower[keep], b, binding)
             if values is None:
                 continue
-            x = np.zeros_like(lp.cost)
+            x = np.zeros_like(c)
             x[keep] = values
             # Restrict the dual independently. The prices returned by the
             # primal restriction need not price the omitted columns correctly.
-            slack = lp.rhs - self.a @ x
+            slack = b - a @ x
             for margin in (1e-5, 1e-3):
-                active = self.equality | (slack <= 10 * margin)
-                tight = self.free | (x > margin)
+                active = form.equality | (slack <= 10 * margin)
+                tight = form.free | (x > margin)
                 prices = self._minimize(
-                    -self.a[active].T.tocsr(),
-                    lp.rhs[active],
-                    np.where(self.equality[active], -np.inf, 0.0),
-                    lp.cost,
+                    -a[active].T.tocsr(),
+                    b[active],
+                    np.where(form.equality[active], -np.inf, 0.0),
+                    c,
                     tight,
                 )
                 if prices is None:
                     continue
-                w = np.zeros_like(lp.rhs)
+                w = np.zeros_like(b)
                 w[active] = prices
-                check = _certificate(lp, x, w)
+                original = form.recover(x)
+                w = w[: len(self.lp.rhs)]
+                check = _certificate(self.lp, original, w)
                 if check.valid:
-                    self._seed_update(active)
+                    self._seed_update(form, active)
                     return Solution(
-                        tuple(x.tolist()), "highs-screened", tuple(w.tolist())
+                        tuple(original.tolist()), "highs-screened", tuple(w.tolist())
                     ), check
         return None
 
@@ -196,9 +259,9 @@ class ScreenedHighsBackend(HighsBackend):
     """Try a sparse interior estimate and certified HiGHS subproblems.
 
     Install stevfns[screened]. The screen targets large continuous planning
-    LPs with free or nonnegative columns and no finite upper bounds. Smaller
-    LPs and incompatible bounds go directly to HiGHS. A failed estimate or
-    certificate also falls back to the unmodified LP. No solution is reused
+    LPs with arbitrary variable bounds. Smaller and dense LPs go directly
+    to HiGHS. A failed estimate or certificate also falls back to the
+    unmodified LP. No solution is reused
     without checking the current costs, limits, and all original equations.
     """
 
@@ -222,30 +285,29 @@ class ScreenedHighsBackend(HighsBackend):
             len(lp.cost) >= self._min_columns
             and len(lp.rhs)
             and lp.matrix.nnz <= 12 * len(lp.cost)
-            and np.all((lp.bounds[:, 0] == 0) | np.isneginf(lp.bounds[:, 0]))
-            and np.isposinf(lp.bounds[:, 1]).all()
-            and (lp.inequalities or np.any(lp.bounds[:, 0] == 0))
+            and np.any(lp.bounds[:, 0] != lp.bounds[:, 1])
+            and (lp.inequalities or np.isfinite(lp.bounds).any())
         )
 
     def _solve_session(self, session: _Session, reused: bool) -> Solution:
         hint = None
         attempt = None
         timing = 0.0
-        eligible = self._eligible(session.lp)
+        eligible = not reused and self._eligible(session.lp)
         trials = _Trials(session, self._options)
-        if eligible and not reused:
+        if eligible:
             start = perf_counter()
             try:
                 with np.errstate(over="raise", invalid="raise", divide="raise"):
-                    hint = estimate(
-                        trials.a, session.lp.rhs, session.lp.cost, trials.free, trials.equality
-                    )
+                    form = _StandardForm(session.lp)
+                    if not (form.free.all() and form.equality.all()):
+                        hint = estimate(form.a, form.b, form.c, form.free, form.equality)
             except (FloatingPointError, RuntimeError):
                 # No estimate is required for the original LP.
                 hint = None
             timing = perf_counter() - start
             if hint is not None:
-                attempt = trials.solve(hint)
+                attempt = trials.solve(form, hint)
 
         if attempt is not None:
             solution, certificate = attempt
