@@ -175,8 +175,11 @@ estimates by the largest residual, both gaps and the sum of absolute
 residual contributions to cost. This lets it recognize a better plan
 when a large flow has reached its rounding limit. The final certificate
 always uses the original unscaled LP. The estimator allows up to 64
-steps without improvement during this refinement within
-the same overall iteration limit. In the last restricted primal trial,
+steps without improvement when refinement starts far from its target.
+When the barrier products already sum to less than 1e-7 but the error
+score is still between 5e-8 and 1e-4, it can allow twelve steps instead
+of six for the row residuals to settle. The overall limit is unchanged.
+In the last restricted primal trial,
 HiGHS can reconsider which inequalities bind. The resulting estimate
 can supply candidate prices. They must pass all four checks above and
 have dual infeasibility at most 1e-9. HiGHS still solves for the decisions.

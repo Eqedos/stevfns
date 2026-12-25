@@ -159,6 +159,38 @@ def test_only_a_progressing_estimate_gets_extra_steps(monkeypatch, decay):
         assert calls < 160
 
 
+@pytest.mark.parametrize("recover", [True, False])
+def test_close_barrier_can_recover_after_a_short_plateau(monkeypatch, recover):
+    calls = 0
+
+    def plateau(self, gap, count):
+        nonlocal calls
+        calls += 1
+        target = 1e-10 if calls == 10 and recover else 6e-8
+        dz, ds = (target - self.z) / 0.995, (target - self.s) / 0.995
+        return _Direction(np.zeros(1), np.zeros(1), dz, ds, 1.0, 1.0)
+
+    monkeypatch.setattr(
+        "stevfns.backends._interior.NewtonSystem",
+        lambda a, f, e, backend: NewtonSystem(a, f, e, "superlu"),
+    )
+    monkeypatch.setattr(_Step, "correct", plateau)
+    monkeypatch.setattr(
+        "stevfns.backends._interior._equilibrate",
+        lambda a, b, c: (a, b, c, np.ones(1), np.ones(1)),
+    )
+    mask = np.zeros(1, dtype=bool)
+    hint = estimate(csr_matrix((1, 1)), np.zeros(1), np.zeros(1), mask, mask, "pardiso")
+    assert hint is not None
+    if recover:
+        assert calls == hint.iterations == 10
+    else:
+        # A stagnant estimate has a hard cap. The gap may round down
+        # slightly after the first step, moving the best point once.
+        assert calls == hint.iterations + 13
+        assert calls <= 15
+
+
 @pytest.mark.parametrize("factorization", ["superlu", "pardiso"])
 def test_refine_when_the_gap_understates_the_error(monkeypatch, factorization):
     # Isolate the estimator policy from the numerical library. A free

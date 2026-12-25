@@ -320,7 +320,14 @@ def estimate(
             and (gap < 0.1 or abs(x @ rd) + abs(w @ rp) > 0.1 * gap)
         ):
             refinement = iteration
-        patience = 64 if refinement is not None and score > 1e-5 else 6
+        if refinement is not None and score > 1e-5:
+            patience = 64
+        elif factorization == "pardiso" and 5e-8 < score <= 1e-4 and gap < 1e-7:
+            # Barrier products can fall below the certificate threshold
+            # several steps before residuals on dense rows follow.
+            patience = 12
+        else:
+            patience = 6
         if best is not None and (iteration - best.iterations > patience or merit > score * 100):
             break
         history.append(merit)
