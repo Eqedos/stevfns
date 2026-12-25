@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -23,6 +23,7 @@ class Estimate:
     system_size: int
     prices: Vector | None = None
     point: Vector | None = None
+    refined_point: Vector | None = None
 
 
 def _equilibrate(
@@ -146,6 +147,56 @@ def _continue_estimate(history: list[float], refinement: int | None = None) -> b
     return min(history[-32:]) <= 0.5 * min(history[-64:-32])
 
 
+def _refine_point(
+    hint: Estimate,
+    system: NewtonSystem,
+    matrix: csr_matrix,
+    rhs: Vector,
+    free: Mask,
+    equality: Mask,
+    row_scale: Vector,
+    column_scale: Vector,
+) -> Vector | None:
+    """Try one feasibility step at the best iterate, keeping its prices.
+
+    A late barrier step can lose accuracy on a dense balance. Recompute
+    the primal residual in the original units and solve only for its
+    effect. A larger diagonal penalty limits movement along almost-free
+    directions. This is still a hint for HiGHS, never a returned plan.
+    """
+    if hint.point is None or hint.prices is None:
+        return None
+
+    def error(slack: Vector) -> float:
+        return max(float(np.max(-slack)), float(np.max(abs(slack[equality]), initial=0)))
+
+    slack = rhs - matrix @ hint.point
+    before = error(slack)
+    if before <= 1e-9:
+        return None
+    # Recover the diagonal ratios z/x and s/w, including the zero
+    # entries on free columns and equality rows, from the stored hint.
+    x = hint.point / column_scale
+    w = hint.prices / row_scale
+    d = np.divide(1.0, hint.variables, out=np.zeros_like(x), where=~free)
+    s = hint.slacks * w
+    rp = row_scale * slack - s
+    d += 1e-6 / np.maximum(1.0, abs(x) / 10)
+    q = hint.slacks + 1e-6 / np.maximum(1.0, abs(w) / 10)
+    system.factor(d, q, 0.0, refine=True)
+    dx, dw = system.solve(np.zeros_like(x), rp)
+    ds = -hint.slacks * dw
+    alpha = min(_step(np.where(free, 1.0, x), np.where(free, 0.0, dx)), _step(s + equality, ds))
+    candidate = (x + (0.999 * alpha) * dx) * column_scale
+    after = rhs - matrix @ candidate
+    if (
+        error(after) < before
+        and abs(after * hint.prices).sum() <= abs(slack * hint.prices).sum()
+    ):
+        return candidate
+    return None
+
+
 def estimate(
     matrix: csr_matrix,
     rhs: Vector,
@@ -247,4 +298,15 @@ def estimate(
         s += ap * direction.ds
         w += ad * direction.dw
         z += ad * direction.dz
+    if best is not None and factorization == "pardiso" and score > goal:
+        try:
+            point = _refine_point(
+                best, system, matrix, rhs, free, equality, row_scale, column_scale
+            )
+        except (RuntimeError, FloatingPointError):
+            # A failure in the optional extra factorization cannot
+            # invalidate the previous estimate or the full LP.
+            point = None
+        if point is not None:
+            best = replace(best, refined_point=point)
     return best

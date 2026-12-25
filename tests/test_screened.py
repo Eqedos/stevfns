@@ -207,6 +207,29 @@ def test_correction_adds_newly_disturbed_balances_and_limits_retries(length, cal
     assert result.objective == pytest.approx(4)
 
 
+@pytest.mark.parametrize("economic", [True, False])
+def test_refined_point_must_certify_or_retry_the_original(economic):
+    net = st.Network()
+    x = st.State("supply")
+    net.add_process("cheap", cost=x, outputs={"power": x})
+    net.add_process("expensive", cost=9 * x, outputs={"power": x})
+    net.add_process("load", inputs={"power": 4})
+    # A balanced plan with unnecessary expensive dispatch must lose to
+    # a valid correction of the earlier, less feasible point.
+    point = np.array([4 - 1e-5, 0.0])
+    refined = np.array([4 - 1e-6, 0.0 if economic else 1e-6])
+    hint = Estimate(np.ones(2), np.zeros(1), 1, 2, np.ones(1), point, refined)
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        result = net.optimize(backend=backend)
+    assert backend.last_run.refined_estimate is economic
+    assert backend.last_run.corrected_estimate
+    assert backend.last_run.certificate.valid
+    assert backend.last_run.native_solves == (1 if economic else 2)
+    assert result.solution.values == pytest.approx([4, 0], abs=1e-10)
+    np.testing.assert_array_equal(point, [4 - 1e-5, 0.0])
+
+
 def test_correction_only_moves_variables_in_violated_rows():
     net = st.Network()
     x = st.State("flow")

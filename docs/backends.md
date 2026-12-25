@@ -180,6 +180,15 @@ that work when measuring a series of scenarios. Check
 `backend.last_run.certified_estimate_prices` to see whether the estimate
 supplied the prices on the most recent solve.
 
+If the PARDISO estimate stalls short of its target, the estimator can
+take one extra Newton step to improve feasibility. It recomputes the
+balance errors in original units and keeps the estimated prices fixed.
+The candidate must reduce the worst violation without increasing the
+sum of absolute row residuals weighted by price. If the candidate fails
+certification after correction, the original estimate is still available.
+`backend.last_run.refined_estimate` is true only when a correction from
+this extra step passes certification.
+
 For a close estimate, HiGHS can minimize the sum of absolute changes to
 the proposed decisions. The first correction uses violated rows and the
 selected decisions that can affect them. All other decisions retain their
@@ -187,10 +196,10 @@ estimated values. If a change disturbs another balance or limit, the next
 trial includes that row and its eligible decisions. If a local correction
 fails or reaches 12 rounds, the solver can retry on all rows with a wider
 set of decisions. This last correction uses a tighter primal tolerance
-of 5e-10 to leave room for rounding. Corrections share a budget of 2,000
-simplex iterations, with at least half available for the retry.
-A small change alone says
-nothing about economic optimality.
+of 5e-10 to leave room for rounding. Each proposed point gets up to 2,000
+simplex iterations for corrections, subject to the overall screening
+budget. The local rounds leave at least half available for the wider retry.
+A small change alone says nothing about economic optimality.
 The adjusted decisions and estimated prices must pass the same checks
 on the original objective, constraints and bounds, including the 1e-9
 dual threshold. When this succeeds, `backend.last_run.corrected_estimate`

@@ -55,6 +55,7 @@ class ScreeningStats:
     certified_estimate_prices: bool = False
     corrected_estimate: bool = False
     correction_rows: int = 0
+    refined_estimate: bool = False
 
 
 def _certificate(lp: LinearProgram, x: Vector, w: Vector) -> Certificate:
@@ -167,6 +168,7 @@ class _Trials:
         self.deferred: tuple[LinearProgram, Vector] | None = None
         self.corrected = False
         self.correction_rows = 0
+        self.refined = False
 
     def _minimize(
         self,
@@ -402,6 +404,14 @@ class _Trials:
         return None
 
     def solve(self, form: _StandardForm, hint: Estimate) -> tuple[Solution, Certificate] | None:
+        if hint.refined_point is not None:
+            # Do not discard the original estimate if moving the decisions
+            # improved balance errors but disturbed a different condition.
+            candidate = replace(hint, point=hint.refined_point)
+            refined = self._correct(form, candidate)
+            if refined is not None:
+                self.corrected = self.refined = True
+                return refined
         corrected = self._correct(form, hint)
         if corrected is not None:
             self.corrected = True
@@ -584,5 +594,6 @@ class ScreenedHighsBackend(HighsBackend):
             certified_estimate_prices=trials.deferred is not None,
             corrected_estimate=trials.corrected,
             correction_rows=trials.correction_rows,
+            refined_estimate=trials.refined,
         )
         return solution

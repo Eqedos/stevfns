@@ -8,7 +8,14 @@ import numpy as np
 import pytest
 from scipy.sparse import csr_matrix
 
-from stevfns.backends._interior import _continue_estimate, _Direction, _Step, estimate
+from stevfns.backends._interior import (
+    Estimate,
+    _continue_estimate,
+    _Direction,
+    _refine_point,
+    _Step,
+    estimate,
+)
 from stevfns.backends._newton import NewtonSystem, _external_order
 
 FACTORIZATIONS = [
@@ -243,7 +250,8 @@ def test_refine_a_small_gap_before_signed_residuals_grow(monkeypatch):
     assert refined == [False, False, True]
 
 
-def test_late_estimate_uses_absolute_cost_impact_and_keeps_zero_price_errors(monkeypatch):
+@pytest.mark.parametrize("fail", [False, True])
+def test_late_estimate_uses_absolute_cost_impact_and_keeps_zero_price_errors(monkeypatch, fail):
     # Free decisions with cancelling cost contributions can make both
     # signed gaps small. Another residual has no effect on the objective.
     calls = 0
@@ -285,17 +293,61 @@ def test_late_estimate_uses_absolute_cost_impact_and_keeps_zero_price_errors(mon
         lambda a, b, c: (a, b, c, np.ones(4), np.ones(4)),
     )
     monkeypatch.setattr(_Step, "correct", near)
-    hint = estimate(
-        csr_matrix(np.diag([0.0, 0.0, 0.0, 1.0])),
-        np.zeros(4),
-        np.array([0.0, 1e-8, 1e-8, 0.0]),
-        np.array([False, True, True, True]),
-        np.ones(4, dtype=bool),
-        "pardiso",
-    )
+    extra = np.array([0.6, 0.0, 0.0, 0.0])
+    with patch(
+        "stevfns.backends._interior._refine_point",
+        side_effect=RuntimeError if fail else None,
+        return_value=extra,
+    ) as refine:
+        hint = estimate(
+            csr_matrix(np.diag([0.0, 0.0, 0.0, 1.0])),
+            np.zeros(4),
+            np.array([0.0, 1e-8, 1e-8, 0.0]),
+            np.array([False, True, True, True]),
+            np.ones(4, dtype=bool),
+            "pardiso",
+        )
+    refine.assert_called_once()
     assert hint is not None
     assert hint.iterations == 2
+    assert hint.refined_point is (None if fail else extra)
     np.testing.assert_allclose(hint.point, [0.6, 0, 0, 2e-8], atol=1e-14)
+
+
+@pytest.mark.parametrize("factorization", FACTORIZATIONS)
+def test_feasibility_step_restores_original_units_and_keeps_estimate(factorization):
+    # The first row is an equality with an unrestricted decision and
+    # a negative price. The inequality has a slack of 2 in scaled units.
+    a = csr_matrix([[2.0, 1.0], [0.0, 4.0]])
+    b = np.array([-2.0, 5.0])
+    free, equality = np.array([True, False]), np.array([True, False])
+    rs, cs = np.array([0.5, 2.0]), np.array([4.0, 0.25])
+    scaled = csr_matrix(a.toarray() * rs[:, None] * cs)
+    system = NewtonSystem(scaled, free, equality, factorization)
+    x, w = np.array([-1.5 + 1e-5, 1.0]), np.array([-2.0, 0.5])
+    hint = Estimate(np.array([-1.0, 4.0]), np.array([0.0, 8.0]), 1, 2, w, x)
+    candidate = _refine_point(hint, system, a, b, free, equality, rs, cs)
+    assert candidate is not None
+    assert abs((a @ candidate - b)[0]) < 3e-8
+    assert 0 <= candidate[1] <= 1.25
+    np.testing.assert_array_equal(hint.point, [-1.5 + 1e-5, 1.0])
+    np.testing.assert_array_equal(hint.prices, [-2.0, 0.5])
+
+
+def test_feasibility_step_rejects_worse_price_impact_and_skips_feasible_points():
+    a = csr_matrix(np.eye(2))
+    mask, units = np.ones(2, dtype=bool), np.ones(2)
+    system = NewtonSystem(a, mask, mask)
+    hint = Estimate(units, np.zeros(2), 1, 2, np.array([0.0, 1.0]), units)
+    with (
+        patch.object(system, "factor") as factor,
+        patch.object(system, "solve", return_value=(np.array([1e-5, 1e-7]), np.zeros(2))),
+    ):
+        assert _refine_point(hint, system, a, units, mask, mask, units, units) is None
+        factor.assert_not_called()
+        b = np.array([1 + 1e-5, 1.0])
+        assert _refine_point(hint, system, a, b, mask, mask, units, units) is None
+        factor.assert_called_once()
 
 
 def test_refinement_limits_scaling_but_solves_the_same_newton_equations():
