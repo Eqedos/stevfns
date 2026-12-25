@@ -221,7 +221,7 @@ def estimate(
                 # Bound the product with each signed component by 1e-8.
                 d = z / positive + 1e-9 / np.maximum(1.0, abs(x) / 10)
                 q = s / prices + 1e-9 / np.maximum(1.0, abs(w) / 10)
-                system.factor(d, q, 0.0)
+                system.factor(d, q, 0.0, refine=True)
             else:
                 system.factor(z / positive, s / prices, 1e-9, 1e-8 if gap < 0.003 else 0.0)
             step = _Step(system, free, equality, positive, prices, z, s, rd, rp)

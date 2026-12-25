@@ -151,8 +151,8 @@ def test_refine_only_when_the_gap_understates_the_error(monkeypatch, factorizati
         def __init__(self, *args):
             pass
 
-        def factor(self, d, q, regularization, pivot=0.0):
-            factors.append((d + regularization, q + regularization))
+        def factor(self, d, q, regularization, pivot=0.0, *, refine=False):
+            factors.append((d + regularization, q + regularization, refine))
 
         def solve(self, *args):
             return np.zeros(2), np.zeros(2)
@@ -177,7 +177,9 @@ def test_refine_only_when_the_gap_understates_the_error(monkeypatch, factorizati
     hint = estimate(csr_matrix((2, 2)), np.zeros(2), np.zeros(2), mask, mask, factorization)
     assert hint is not None
     assert hint.iterations == 1
-    d, q = factors[2]
+    d, q, refine = factors[2]
+    assert not factors[0][2]
+    assert refine == (factorization == "pardiso")
     # Subtract initialization, the first step and the step at the best point.
     extra_steps = len(factors) - 3
     if factorization == "pardiso":
@@ -188,6 +190,23 @@ def test_refine_only_when_the_gap_understates_the_error(monkeypatch, factorizati
         np.testing.assert_allclose(d, [1e-4 / 4 + 1e-9, 1e-9], rtol=1e-10, atol=0)
         np.testing.assert_allclose(q, [1e-4 / 2 + 1e-9, 1e-9], rtol=1e-10, atol=0)
         assert extra_steps == 6
+
+
+def test_refinement_limits_scaling_but_solves_the_same_newton_equations():
+    pytest.importorskip("pydiso")
+    a = csr_matrix([[1.0, -2.0], [3.0, 0.0]])
+    mask = np.ones(2, dtype=bool)
+    system = NewtonSystem(a, mask, mask, "pardiso")
+    d, s = np.array([1e-12, 1e-10]), np.array([1e-10, 1e-12])
+    p, q = np.array([-1.0, 5.0]), np.array([3.0, 2.0])
+    system.factor(d, s, 1e-9)
+    engine = system.lu.engine
+    system.factor(d, s, 0.0, refine=True)
+    assert system.lu.engine is engine
+    np.testing.assert_array_equal(system.lu.scale, np.full(4, 10.0))
+    dx, dw = system.solve(p, q)
+    np.testing.assert_allclose(d * dx + a.T @ dw, p, rtol=1e-12)
+    np.testing.assert_allclose(a @ dx - s * dw, q, rtol=1e-12)
 
 
 def test_pardiso_import_is_optional_and_local_to_its_factorization():
