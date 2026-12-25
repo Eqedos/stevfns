@@ -177,10 +177,16 @@ that work when measuring a series of scenarios. Check
 supplied the prices on the most recent solve.
 
 For a close estimate, HiGHS can minimize the sum of absolute changes to
-the proposed decisions. This trial keeps all rows, leaves unselected
-decisions at their estimated values and allows at most 2,000 simplex
-iterations. A small change alone says nothing about economic optimality.
+the proposed decisions. The first correction uses violated rows and the
+selected decisions that can affect them. All other decisions retain their
+estimated values. If a change disturbs another balance or limit, the next
+trial includes that row and its eligible decisions. The solver can try
+all rows after 12 rounds or when a local correction fails. Corrections
+share a budget of 2,000 simplex iterations. A small change alone says
+nothing about economic optimality.
 The adjusted decisions and estimated prices must pass the same checks
 on the original objective, constraints and bounds, including the 1e-9
 dual threshold. When this succeeds, `backend.last_run.corrected_estimate`
-is true and `primal_columns` counts the decisions allowed to change.
+is true. The fields `correction_rows` and `primal_columns` count the rows
+and decisions in the last successful correction. The initial interior
+estimate and final checks still use the complete problem.

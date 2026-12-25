@@ -177,6 +177,52 @@ def test_correction_restores_bounds_and_preserves_the_first_result_on_update(err
     assert result.objective == pytest.approx(4)
 
 
+@pytest.mark.parametrize(("length", "calls"), [(2, 2), (17, 13)])
+def test_correction_adds_newly_disturbed_balances_and_limits_retries(length, calls):
+    # The final demand is the only initial violation. Moving its supply
+    # exposes one earlier balance at a time, each needing a new decision.
+    net = st.Network()
+    x = st.State("flow")
+    net.add_process("source", cost=x, outputs={"item0": x})
+    for i in range(1, length):
+        net.add_process(f"link{i}", inputs={f"item{i - 1}": x}, outputs={f"item{i}": x})
+    net.add_process("load", inputs={f"item{length - 1}": 4})
+    direct = net.optimize(backend=st.HighsBackend())
+    hint = Estimate(
+        np.ones(length),
+        np.zeros(length),
+        1,
+        length,
+        np.asarray(direct.solution.duals),
+        np.full(length, 4 - 2e-5),
+    )
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        result = net.optimize(backend=backend)
+    assert backend.last_run.corrected_estimate
+    assert backend.last_run.correction_rows == length
+    assert backend.last_run.native_solves == calls
+    assert backend.last_run.certificate.valid
+    assert result.solution.values == pytest.approx(direct.solution.values, abs=1e-10)
+    assert result.objective == pytest.approx(4)
+
+
+def test_correction_only_moves_variables_in_violated_rows():
+    net = st.Network()
+    x = st.State("flow")
+    for resource in ("water", "heat", "electricity"):
+        net.add_process(resource, cost=x, outputs={resource: x})
+        net.add_process(f"load-{resource}", inputs={resource: 1})
+    hint = Estimate(np.ones(3), np.zeros(3), 1, 3, np.ones(3), np.array([1, 1 + 2e-5, 1]))
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        result = net.optimize(backend=backend)
+    assert backend.last_run.corrected_estimate
+    assert backend.last_run.correction_rows == 1
+    assert backend.last_run.primal_columns == 1
+    assert result.solution.values == pytest.approx([1, 1, 1])
+
+
 def test_closest_feasible_correction_can_be_suboptimal_on_the_real_objective():
     net = st.Network()
     x = st.State("power")

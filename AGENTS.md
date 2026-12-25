@@ -58,6 +58,8 @@
   and complementarity. Fall back to the full LP if certification fails.
   A correction LP only proposes a plan. Certify the economic objective and
   original prices independently and never reuse the correction basis.
+  After each partial correction, check all rows for new violations and
+  include all eligible decisions touching the expanded row set.
   Run `uv run --locked --extra screened pytest` to exercise nested dissection.
   Keep PARDISO optional and reuse its symbolic analysis only within a fixed
   Newton pattern. Test both factorizations with `uv run --locked --extra

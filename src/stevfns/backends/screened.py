@@ -54,6 +54,7 @@ class ScreeningStats:
     auxiliary_rows: int = 0
     certified_estimate_prices: bool = False
     corrected_estimate: bool = False
+    correction_rows: int = 0
 
 
 def _certificate(lp: LinearProgram, x: Vector, w: Vector) -> Certificate:
@@ -165,6 +166,7 @@ class _Trials:
         self.basis: Any = None
         self.deferred: tuple[LinearProgram, Vector] | None = None
         self.corrected = False
+        self.correction_rows = 0
 
     def _minimize(
         self,
@@ -295,20 +297,57 @@ class _Trials:
         self.deferred = (replace(self.lp, rhs=self.lp.rhs.copy()), x)
         return Solution(tuple(original.tolist()), "highs-screened", tuple(w.tolist())), check
 
+    def _move(
+        self,
+        form: _StandardForm,
+        x: Vector,
+        residual: Vector,
+        allowed: Mask,
+        rows: Mask,
+        budget: int,
+    ) -> Vector | None:
+        """Find a minimum-change correction for the selected rows.
+
+        Write x = x₀ + p - n, with p, n ≥ 0. Minimize sum(p + n) so the
+        zero correction starts dual feasible. Moving a decision absent
+        from these rows only increases this objective, so leave it at x₀.
+        """
+        from scipy import sparse
+
+        selected = form.a if rows.all() else form.a[rows]
+        keep = np.zeros_like(allowed)
+        keep[selected.indices] = True
+        keep &= allowed
+        self.columns = n = int(keep.sum())
+        if not n:
+            return None
+        a = selected[:, keep]
+        # For nonnegative variables n ≤ x₀ is sufficient. An optimal
+        # correction never increases and decreases the same variable.
+        upper = np.full(2 * n, np.inf)
+        upper[n:] = np.where(form.free[keep], np.inf, x[keep])
+        step = self._minimize(
+            sparse.hstack((a, -a), format="csr"),
+            np.ones(2 * n),
+            np.zeros(2 * n),
+            residual[rows],
+            form.equality[rows],
+            upper=upper,
+            pivot_limit=budget,
+            presolve=False,
+        )
+        if step is None:
+            return None
+        candidate = x.copy()
+        candidate[keep] += step[:n] - step[n:]
+        return candidate
+
     def _correct(
         self, form: _StandardForm, hint: Estimate
     ) -> tuple[Solution, Certificate] | None:
-        """Try a short HiGHS solve for the smallest feasible change to a close point.
-
-        Write x = x₀ + p - n, with p, n ≥ 0. Minimize sum(p + n) so the
-        zero correction starts dual feasible. Keep all rows and freeze the
-        unselected columns at x₀. This objective measures distance only.
-        Optimality still requires a certificate for the original objective.
-        """
+        """Generate violated rows, then certify the original economic LP."""
         if hint.point is None or hint.prices is None:
             return None
-        from scipy import sparse
-
         x = hint.point
         w = hint.prices[: len(self.lp.rhs)]
         before = _certificate(self.lp, form.recover(x), w)
@@ -318,30 +357,42 @@ class _Trials:
             or (x[~form.free] < 0).any()
         ):
             return None
-        keep = form.free | (hint.variables > 1e-5)
-        self.columns = n = int(keep.sum())
-        if not n:
-            return None
-        a = form.a[:, keep]
-        # For nonnegative variables n ≤ x₀ is sufficient. An optimal
-        # correction never increases and decreases the same variable.
-        upper = np.full(2 * n, np.inf)
-        upper[n:] = np.where(form.free[keep], np.inf, x[keep])
-        step = self._minimize(
-            sparse.hstack((a, -a), format="csr"),
-            np.ones(2 * n),
-            np.zeros(2 * n),
-            form.b - form.a @ x,
-            form.equality,
-            upper=upper,
-            pivot_limit=2000,
-            presolve=False,
-        )
-        if step is None:
-            return None
-        candidate = x.copy()
-        candidate[keep] += step[:n] - step[n:]
-        return self._certify_prices(form, candidate, hint.prices)
+
+        def violated(slack: Vector) -> Mask:
+            return (slack < -1e-9) | (form.equality & (slack > 1e-9))
+
+        allowed = form.free | (hint.variables > 1e-5)
+        residual = form.b - form.a @ x
+        rows = violated(residual)
+        stop = max(0, self.remaining - 2000)
+        # Only a few rows may require a change. Each correction starts
+        # from the same point and includes every newly violated row.
+        # Cap the number of rounds and try all rows on the last one.
+        rounds = 12
+        for attempt in range(rounds + 1):
+            if self.remaining <= stop:
+                break
+            if attempt == rounds or not rows.any():
+                rows[:] = True
+            candidate = self._move(form, x, residual, allowed, rows, self.remaining - stop)
+            if candidate is None:
+                if rows.all():
+                    break
+                rows[:] = True
+                continue
+            if not rows.all():
+                missing = violated(form.b - form.a @ candidate) & ~rows
+                if missing.any():
+                    rows |= missing
+                    continue
+            result = self._certify_prices(form, candidate, hint.prices)
+            if result is not None:
+                self.correction_rows = int(rows.sum())
+                return result
+            if rows.all():
+                break
+            rows[:] = True
+        return None
 
     def solve(self, form: _StandardForm, hint: Estimate) -> tuple[Solution, Certificate] | None:
         corrected = self._correct(form, hint)
@@ -525,5 +576,6 @@ class ScreenedHighsBackend(HighsBackend):
             certificate,
             certified_estimate_prices=trials.deferred is not None,
             corrected_estimate=trials.corrected,
+            correction_rows=trials.correction_rows,
         )
         return solution
