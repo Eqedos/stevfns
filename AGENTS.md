@@ -31,7 +31,9 @@
   map. Index cost terms, unused states, limits, inputs and outputs in this
   order within each occurrence. Combine asset contributions
   before checking fixed balances and keep the one-shot solve independent
-  of update sessions.
+  of update sessions. For streamed exports, label decisions one asset
+  at a time, keep prices in global balance order and compare all four
+  tables against the regular renderer for the same solution.
   In the GMPA importer, accept a disabled sum of squares only after checking
   that its source coefficient is exactly zero. Preserve its decision domain.
   Rebuild the network when cost parameters change.

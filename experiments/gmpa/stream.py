@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from array import array
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import cvxpy as cp
 import numpy as np
@@ -18,6 +18,14 @@ from stevfns.expressions import _label, expression
 
 
 @dataclass
+class TableIndex:
+    """Only an export needs to retain labels for the global rows and columns."""
+
+    columns: dict[str, slice] = field(default_factory=dict)
+    balances: dict[tuple[str, st.Time], int] = field(default_factory=dict)
+
+
+@dataclass
 class Assembly:
     lp: LinearProgram
     constant: float
@@ -25,7 +33,7 @@ class Assembly:
 
     def solve(
         self, backend: st.ScreenedHighsBackend
-    ) -> tuple[NDArray[np.float64], str, float, float]:
+    ) -> tuple[NDArray[np.float64], st.Solution, float, float]:
         """Check all rows and variables in the assembled continuous problem."""
         lp = self.lp
         solution = backend._solve_once(lp) if len(lp.cost) else st.Solution((), "constant")
@@ -48,7 +56,7 @@ class Assembly:
         )
         if error > 1e-6:
             raise st.OptimizationError("invalid_solution", f"Violation {error:.4g}")
-        return x, solution.solver, objective, error
+        return x, solution, objective, error
 
     def audit(
         self, case: Case, x: NDArray[np.float64], objective: float
@@ -129,7 +137,7 @@ class _AssetRows:
         return j
 
 
-def assemble_case(case: Case) -> Assembly:
+def assemble_case(case: Case, *, tables: TableIndex | None = None) -> Assembly:
     """Combine local limits and resource terms in the order of Case.network()."""
     costs = array("d")
     constants: list[float] = []
@@ -138,7 +146,9 @@ def assemble_case(case: Case) -> Assembly:
     seen = set()
     limits, flows = _Rows(), _Rows()
     rhs = array("d")
-    nodes: dict[tuple[str, st.Time], int] = {}
+    if tables is not None and (tables.columns or tables.balances):
+        raise ValueError("Use a new table index for each fresh solve")
+    nodes: dict[tuple[str, st.Time], int] = {} if tables is None else tables.balances
     destination = array("i")
     amounts: list[list[float]] = []
     names = set()
@@ -152,6 +162,8 @@ def assemble_case(case: Case) -> Assembly:
         block = _AssetRows(case, asset)
         constants.append(block.constant)
         columns = [0] * len(block.order)
+        if tables is not None:
+            tables.columns[asset.name] = slice(len(costs), len(costs) + len(columns))
         for j in block.order:
             state = block.states[j]
             if state.kind != "continuous":

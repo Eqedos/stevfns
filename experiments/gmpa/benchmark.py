@@ -25,7 +25,8 @@ from samples import (
     read_structure,
     span,
 )
-from stream import assemble_case
+from stream import TableIndex, assemble_case
+from stream_tables import export_streamed
 
 import stevfns as st
 
@@ -137,7 +138,8 @@ def measure(
             )
             read = perf_counter()
             if args.stream:
-                assembly = assemble_case(case)
+                tables = TableIndex() if export is not None else None
+                assembly = assemble_case(case, tables=tables)
             else:
                 network, decisions = case.network()
         else:
@@ -145,7 +147,10 @@ def measure(
             read = perf_counter()
         placed = perf_counter()
         if args.stream:
-            x, solver, objective, max_violation = assembly.solve(backend)
+            x, plan, objective, max_violation = assembly.solve(backend)
+            solver = plan.solver
+            if tables is None:
+                del plan
             end = perf_counter()
             violation, difference = assembly.audit(case, x, objective)
             audited = perf_counter()
@@ -195,7 +200,11 @@ def measure(
         if export is not None:
             path = export / str(len(records) + 1)
             started = perf_counter()
-            export_tables(result, scenario, path)
+            if args.stream:
+                export_streamed(case, tables, plan, objective, scenario, path)
+                del plan, tables
+            else:
+                export_tables(result, scenario, path)
             data["export_s"] = perf_counter() - started
             data["tables"] = str(path)
         records.append(data)
@@ -254,8 +263,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("Expected at least one run")
-    if args.stream and (args.backend != "screened" or args.export is not None):
-        parser.error("--stream requires --backend screened and does not build export tables")
+    if args.stream and args.backend != "screened":
+        parser.error("--stream requires --backend screened")
     if args.stream and len(args.scenarios) > 1 and not args.fresh:
         parser.error("Use --fresh with --stream for multiple scenarios")
     if args.backend != "highs" and (args.presolve != "choose" or args.solver != "choose"):

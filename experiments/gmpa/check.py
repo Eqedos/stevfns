@@ -17,7 +17,14 @@ import cvxpy as cp
 import numpy as np
 import pandas as pd
 from adapter import Asset, Case, Endpoint, Expressions, load_case
-from benchmark import TimedHighs, defer_collection, highs_packages, measure, reference_targets
+from benchmark import (
+    TimedHighs,
+    defer_collection,
+    export_tables,
+    highs_packages,
+    measure,
+    reference_targets,
+)
 from samples import (
     TABLES,
     case_folder,
@@ -27,7 +34,8 @@ from samples import (
     scenario_folder,
     span,
 )
-from stream import assemble_case
+from stream import TableIndex, assemble_case
+from stream_tables import export_streamed
 
 import stevfns as st
 from stevfns.backends._linear import assemble
@@ -38,7 +46,10 @@ def compare_assembly(case: Case) -> None:
     network, decisions = case.network()
     model = network.compile()
     expected = assemble(model)
-    streamed = assemble_case(case)
+    labels = TableIndex()
+    streamed = assemble_case(case, tables=labels)
+    with np.testing.assert_raises_regex(ValueError, "new table index"):
+        assemble_case(case, tables=labels)
     for d, (source, indices) in zip(decisions, streamed.decisions, strict=True):
         assert source is d.source
         np.testing.assert_array_equal(
@@ -55,11 +66,25 @@ def compare_assembly(case: Case) -> None:
     assert streamed.constant == model.objective(np.zeros(len(lp.cost)))
     if find_spec("highspy"):
         backend = st.ScreenedHighsBackend(min_columns=0)
-        values, _, objective, error = streamed.solve(backend)
+        values, solution, objective, error = streamed.solve(backend)
         assert error <= 1e-6
         assert max(streamed.audit(case, values, objective)) < 1e-6
         result = network.optimize(backend=st.HighsBackend())
         assert math.isclose(objective, result.objective, rel_tol=0, abs_tol=1e-6)
+        # Use the same checked plan for both renderers. Equal-cost
+        # optima need not choose the same dispatch or shadow prices.
+        with TemporaryDirectory() as tmp:
+            plain, fast = Path(tmp) / "regular", Path(tmp) / "streamed"
+            export_tables(st.Result(model, solution, error), "trial", plain)
+            export_streamed(case, labels, solution, objective, "trial", fast)
+            for table in ("states", "flows", "balances", "costs"):
+                pd.testing.assert_frame_equal(
+                    pd.read_csv(fast / f"{table}.csv"),
+                    pd.read_csv(plain / f"{table}.csv"),
+                    check_dtype=False,
+                    atol=1e-12,
+                    rtol=1e-12,
+                )
 
 
 def check_streamed_cases() -> None:
@@ -68,6 +93,15 @@ def check_streamed_cases() -> None:
     compare_assembly(case)
     case.select("4")
     compare_assembly(case)
+    fixed = Case(
+        [
+            Asset("supply", 1, [Endpoint("fixed", 3, True, 1)]),
+            Asset("demand", 0, [Endpoint("fixed", 3, False, 1)]),
+        ],
+        {("fixed", 3): False},
+        lambda _: None,
+    )
+    compare_assembly(fixed)
     # Unused components precede limits and flows in the scalar compiler.
     # Inputs precede outputs even when assets enumerate their supplies first.
     bids = cp.Variable(4, bounds=[np.array([1, 2, 0, 4]), np.array([3, 2, 8, 5])])
@@ -637,6 +671,29 @@ def check_export(folder: Path) -> None:
     ):
         measure(args, {"7": 0}, folder / "rejected")
     assert not (folder / "rejected").exists()
+    if find_spec("highspy"):
+        args.backend = "screened"
+        args.factorization = "superlu"
+        args.stream = args.fresh = True
+
+        def load(*params, **kwargs):
+            case = fixture()
+            case.select(params[2])
+            return case
+
+        with patch("benchmark.load_case", side_effect=load):
+            rows = measure(args, {"7": 36.0, "4": 54.0}, folder / "fresh")
+            for i, row in enumerate(rows, 1):
+                assert row["export_s"] >= 0
+                path = folder / "fresh" / str(i)
+                for name in ("states", "flows", "balances", "costs"):
+                    saved = pd.read_csv(path / f"{name}.csv", dtype={"scenario": str})
+                    assert set(saved.scenario) == {row["scenario"]}
+                assert math.isclose(saved.weighted_cost.sum(), row["objective"])
+                assert pd.read_csv(path / "balances.csv").dual.notna().all()
+            with np.testing.assert_raises(RuntimeError):
+                measure(args, {"7": 0}, folder / "invalid")
+            assert not (folder / "invalid").exists()
 
 
 def check_distributions() -> None:

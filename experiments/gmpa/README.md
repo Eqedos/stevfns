@@ -230,10 +230,16 @@ uv run --locked --extra screened python experiments/gmpa/benchmark.py "$source_d
 ```
 
 Use this option for affine asset rules, including supported peak charges.
-Use the standard path for `--export`, parameter updates and piecewise rules
-that require the backend to lift expressions. Multiple streamed scenarios
-require `--fresh`. In a streamed report, `translate_s` includes sparse
-compilation. Compare `total_s` across paths to include all compilation.
+Add `--export "$report/stream-tables"` to save the four CSVs after the
+checks pass. The exporter revisits one asset at a time to label its values
+and reads prices from the global solve. It does not run another solver.
+Leave out `--export` for timing alone to skip retaining the table index.
+
+Use the standard path for parameter updates and piecewise rules that
+require the backend to lift expressions. Multiple streamed scenarios require
+`--fresh`. In a streamed report, `translate_s` includes sparse compilation.
+Compare `total_s` across paths to include all compilation. The separate
+`export_s` field includes the time to reconstruct the local labels.
 
 ### Parallel CPU option
 
