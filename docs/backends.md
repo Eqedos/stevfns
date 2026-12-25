@@ -161,9 +161,10 @@ thread settings alone.
 PARDISO reuses the sparse analysis across iterations and rescales the
 system before each numerical factorization. The estimator checks how much
 primal and dual residuals each contribute to the objective gap. When those
-contributions are large relative to a small complementarity gap, it reduces
-the diagonal regularization on large decisions and prices, caps the
-scaling of small diagonals and refines the linear solves. The estimator
+contributions are large relative to a small complementarity gap, or the
+gap falls below 0.1 while accuracy is still poor, it reduces the diagonal
+regularization on large decisions and prices, caps the scaling of small
+diagonals and refines the linear solves. The estimator
 allows up to 64 steps without improvement during this refinement within
 the same overall iteration limit. In the last restricted primal trial,
 HiGHS can reconsider which inequalities bind. The resulting estimate

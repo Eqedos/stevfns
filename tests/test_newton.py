@@ -140,7 +140,7 @@ def test_only_a_progressing_estimate_gets_extra_steps(monkeypatch, decay):
 
 
 @pytest.mark.parametrize("factorization", ["superlu", "pardiso"])
-def test_refine_only_when_the_gap_understates_the_error(monkeypatch, factorization):
+def test_refine_when_the_gap_understates_the_error(monkeypatch, factorization):
     # Isolate the estimator policy from the numerical library. A free
     # variable and an equality multiplier are deliberately negative.
     factors = []
@@ -190,6 +190,45 @@ def test_refine_only_when_the_gap_understates_the_error(monkeypatch, factorizati
         np.testing.assert_allclose(d, [1e-4 / 4 + 1e-9, 1e-9], rtol=1e-10, atol=0)
         np.testing.assert_allclose(q, [1e-4 / 2 + 1e-9, 1e-9], rtol=1e-10, atol=0)
         assert extra_steps == 6
+
+
+def test_refine_a_small_gap_before_signed_residuals_grow(monkeypatch):
+    # Start above the refinement window, then make the primal and dual
+    # residuals zero while complementarity is small but still significant.
+    refined = []
+
+    class System:
+        size = 4
+
+        def __init__(self, *args):
+            pass
+
+        def factor(self, *args, refine=False):
+            refined.append(refine)
+
+        def solve(self, *args):
+            return np.zeros(2), np.zeros(2)
+
+    def near(self, gap, count):
+        if len(refined) > 2:
+            np.testing.assert_allclose(self.rd, 0, atol=1e-14)
+            np.testing.assert_allclose(self.rp, 0, atol=1e-14)
+            raise RuntimeError("Stop after the first refined factor")
+        delta = np.full(2, (0.02 - 0.6) / 0.995)
+        return _Direction(np.zeros(2), np.zeros(2), delta, delta, 1.0, 1.0)
+
+    monkeypatch.setattr("stevfns.backends._interior.NewtonSystem", System)
+    monkeypatch.setattr(
+        "stevfns.backends._interior._equilibrate",
+        lambda a, b, c: (a, b, c, np.ones(2), np.ones(2)),
+    )
+    monkeypatch.setattr(_Step, "correct", near)
+    mask = np.zeros(2, dtype=bool)
+    v = np.full(2, 0.02)
+    hint = estimate(csr_matrix((2, 2)), v, v, mask, mask, "pardiso")
+    assert hint is not None
+    assert hint.iterations == 1
+    assert refined == [False, False, True]
 
 
 def test_refinement_limits_scaling_but_solves_the_same_newton_equations():

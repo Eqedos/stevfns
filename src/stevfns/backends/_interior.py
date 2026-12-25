@@ -200,12 +200,15 @@ def estimate(
         # The objective gap is gap + xᵀrd + wᵀrp. The last two terms can
         # cancel each other. Look at both magnitudes before a large price
         # or decision amplifies a small perturbation and stalls the search.
+        # At the first usable gap, refine even if both signed products
+        # are small. Waiting for them to grow can lose a good active set
+        # in one poorly scaled Newton step.
         if (
             factorization == "pardiso"
             and refinement is None
             and score > 1e-5
             and gap < 1.0
-            and abs(x @ rd) + abs(w @ rp) > 0.1 * gap
+            and (gap < 0.1 or abs(x @ rd) + abs(w @ rp) > 0.1 * gap)
         ):
             refinement = iteration
         patience = 64 if refinement is not None and score > 1e-5 else 6
