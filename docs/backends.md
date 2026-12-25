@@ -224,3 +224,22 @@ dual threshold. When this succeeds, `backend.last_run.corrected_estimate`
 is true. The fields `correction_rows` and `primal_columns` count the rows
 and decisions in the last successful correction. The initial interior
 estimate and final checks still use the complete problem.
+
+### Unused capacity with zero cost
+
+If installing capacity costs nothing and there is no upper limit, an
+interior estimate can leave a large amount of unused capacity in a plan
+that already has the optimal cost. After a successful correction the
+backend can solve a small second LP. It seeks to reduce absolute values
+along directions that could otherwise grow indefinitely at zero cost.
+Every decision with a nonzero objective coefficient stays fixed, even
+when the coefficient is very small. The solver keeps all original limits
+and balances and never moves a decision past zero.
+
+The second LP can use up to 1,000 of the remaining simplex iterations.
+Its prices and basis are discarded. The revised plan must pass the full
+certificate using the original costs and the previously certified prices.
+If it fails, the earlier certified plan stands. The field
+`backend.last_run.trimmed_columns` counts changes larger than 1e-7.
+This tie-break can remove excess stock. It does not make a dispatch or
+investment plan unique.

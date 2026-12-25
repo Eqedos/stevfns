@@ -67,6 +67,9 @@
   Preserve the original estimate and prices when refining feasibility.
   Check a joint prediction with its own prices. Retry the original point
   and prices if the refined proposals fail certification.
+  To trim excess after correction, hold all nonzero-cost decisions fixed
+  and move only toward zero along feasible, unbounded directions. Keep
+  the certified plan unless its replacement passes the same checks.
   When confirming a borderline HiGHS infeasibility, discard the old basis,
   keep the original tolerances and independently certify the full retry.
   Run `uv run --locked --extra screened pytest` to exercise nested dissection.

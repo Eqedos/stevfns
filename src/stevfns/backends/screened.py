@@ -57,6 +57,7 @@ class ScreeningStats:
     correction_rows: int = 0
     refined_estimate: bool = False
     refined_prices: bool = False
+    trimmed_columns: int = 0
 
 
 def _certificate(lp: LinearProgram, x: Vector, w: Vector) -> Certificate:
@@ -138,6 +139,48 @@ class _StandardForm:
         x[self.columns] += self.sign * values
         return x
 
+    def removable(self, x: Vector) -> Vector:
+        """Distance toward zero or the nearest bound, in standard coordinates."""
+        distance = abs(x)
+        if self.offset is not None:
+            # An offset can put the origin between the current value and
+            # the bound. Never move a decision through or away from zero.
+            distance += np.minimum(0.0, self.offset[self.columns] * self.sign)
+        return np.maximum(distance, 0.0)
+
+
+def _ray_support(
+    form: _StandardForm, x: Vector, distance: Vector
+) -> tuple[Indices, Indices, csr_matrix]:
+    """Discard columns that cannot grow indefinitely at zero objective cost.
+
+    For a proposed increase of absolute magnitudes, a row with only
+    positive terms would eventually exceed its upper limit. Equality
+    rows with only negative terms cannot change either. Removing the
+    affected columns can expose more such rows. This only reduces the
+    work of the secondary LP, which enforces the actual ray conditions.
+    """
+    cols = np.flatnonzero((form.c == 0) & (distance > 1e-7))
+    matrix = form.a[:, cols]
+    matrix.data *= np.sign(x[cols])[matrix.indices]
+    rows = np.flatnonzero(np.diff(matrix.indptr))
+    matrix = matrix[rows]
+    for _ in range(12):
+        if not len(rows):
+            break
+        positive = np.add.reduceat(matrix.data > 0, matrix.indptr[:-1])
+        blocked = (positive == np.diff(matrix.indptr)) | (form.equality[rows] & (positive == 0))
+        if not blocked.any():
+            break
+        keep = np.ones(len(cols), dtype=bool)
+        keep[matrix[blocked].indices] = False
+        cols = cols[keep]
+        matrix = matrix[:, keep]
+        active = np.diff(matrix.indptr) > 0
+        rows = rows[active]
+        matrix = matrix[active]
+    return cols, rows, matrix
+
 
 def _largest_component(a: csr_matrix) -> int:
     """Count columns in the largest connected part of the row-column graph."""
@@ -162,6 +205,7 @@ class _Trials:
         self.options = options
         self.lp = session.lp
         self.elapsed = 0.0
+        self.trimmed = 0
         self.solves = 0
         self.columns = 0
         self.remaining = max(2000, len(self.lp.cost))
@@ -323,8 +367,62 @@ class _Trials:
                 return w, check
         return None
 
+    def _trim(self, form: _StandardForm, x: Vector) -> Vector | None:
+        """Remove excess activity along unbounded, zero-cost directions.
+
+        On such a ray an interior point can have arbitrarily large unused
+        capacity. For nonnegative reductions d and the signed columns B,
+        Bd <= 0 allows growth in the opposite direction without limit.
+        The other inequality, -Bd <= slack, preserves feasibility when
+        subtracting d. Enforce Bd = 0 on every equality.
+        """
+        from scipy import sparse
+
+        distance = form.removable(x)
+        if not np.any((form.c == 0) & (distance > 1e-7)):
+            return None
+        cols, rows, matrix = _ray_support(form, x, distance)
+        if not len(cols):
+            return None
+        amount = distance[cols]
+        if len(rows):
+            equality = form.equality[rows]
+            limits = rows[~equality]
+            slack = form.b[limits] - form.a[limits] @ x
+            # A small existing residual may already be within tolerance.
+            # Do not let it grow. Recheck the original LP after the move.
+            movement = self._minimize(
+                sparse.vstack((matrix, -matrix[~equality]), format="csr"),
+                -np.ones(len(cols)),
+                np.zeros(len(cols)),
+                np.concatenate((np.zeros(len(rows)), np.maximum(0.0, slack))),
+                np.concatenate((equality, np.zeros(len(limits), dtype=bool))),
+                upper=amount,
+                pivot_limit=1000,
+            )
+            if (
+                movement is None
+                or not np.isfinite(movement).all()
+                or np.any(movement < 0)
+                or np.any(movement > amount)
+            ):
+                return None
+            change = matrix @ movement
+            if (
+                not np.isfinite(change).all()
+                or np.any(change > 1e-9)
+                or np.any(change[equality] < -1e-9)
+            ):
+                return None
+            amount = movement
+        if not np.any(amount > 1e-7):
+            return None
+        proposal = x.copy()
+        proposal[cols] -= np.sign(x[cols]) * amount
+        return proposal
+
     def _certify_prices(
-        self, form: _StandardForm, x: Vector, prices: Vector
+        self, form: _StandardForm, x: Vector, prices: Vector, *, trim: bool = False
     ) -> tuple[Solution, Certificate] | None:
         """Test prices after removing caps and restoring all original bounds."""
         original = form.recover(x)
@@ -332,6 +430,20 @@ class _Trials:
         check = _certificate(self.lp, original, w)
         if not (check.valid and check.dual <= 1e-9):
             return None
+        if trim:
+            # A numerical failure in this optional tie-break must not
+            # discard the solution that already passed the economic tests.
+            try:
+                with np.errstate(over="raise", invalid="raise"):
+                    proposal = self._trim(form, x)
+            except (RuntimeError, FloatingPointError):
+                proposal = None
+            if proposal is not None:
+                adjusted = form.recover(proposal)
+                tested = _certificate(self.lp, adjusted, w)
+                if tested.valid and tested.dual <= 1e-9:
+                    self.trimmed = int(np.count_nonzero(abs(adjusted - original) > 1e-7))
+                    x, original, check = proposal, adjusted, tested
         # A trial basis need not be dual feasible on the original LP.
         # Prepare a dual basis only on reuse. Updates mutate rhs in place.
         self.deferred = (replace(self.lp, rhs=self.lp.rhs.copy()), x)
@@ -436,7 +548,7 @@ class _Trials:
                     if missing.any():
                         rows |= missing
                         continue
-                result = self._certify_prices(form, candidate, hint.prices)
+                result = self._certify_prices(form, candidate, hint.prices, trim=True)
                 if result is not None:
                     self.correction_rows = int(rows.sum())
                     return result
@@ -639,5 +751,6 @@ class ScreenedHighsBackend(HighsBackend):
             correction_rows=trials.correction_rows,
             refined_estimate=trials.refined,
             refined_prices=trials.refined_prices,
+            trimmed_columns=trials.trimmed,
         )
         return solution

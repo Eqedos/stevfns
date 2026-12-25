@@ -407,6 +407,138 @@ def test_large_problem_reserves_enough_iterations_to_finish_a_wider_correction()
     assert not any(result.values[m:])
 
 
+@pytest.mark.parametrize("demand", [0.0, 7.0])
+def test_trim_zero_cost_installations_down_to_required_peak(demand):
+    from scipy.sparse import csr_matrix
+
+    # Paid shipment, installation, stock, free peak. Installing excess
+    # stock changes no cost but the shipment still needs enough capacity.
+    lp = LinearProgram(
+        np.array([2.0, 0.0, 0.0, 0.0]),
+        csr_matrix([[-1.0, 0, 0, 0], [0, -1, 1, 0], [0, 0, -1, 1], [1, 0, 0, -1]]),
+        np.array([-demand, 0.0, 0.0, 0.0]),
+        [1],
+        [0, 2, 3],
+        np.array([[0.0, np.inf]] * 3 + [[-np.inf, np.inf]]),
+        None,
+    )
+    point = np.array([demand, 100.0, 100.0, 90.0])
+    prices = np.array([2.0, 0.0, 0.0, 0.0])
+    hint = Estimate(np.ones(4), np.zeros(4), 1, 4, prices, point)
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        solution = backend._solve_once(lp)
+    assert backend.last_run.corrected_estimate
+    assert backend.last_run.trimmed_columns == 3
+    assert backend.last_run.native_solves == 2
+    assert backend.last_run.certificate.valid
+    assert solution.values == pytest.approx([demand] * 4)
+    assert solution.duals == pytest.approx(prices)
+    assert point.tolist() == [demand, 100.0, 100.0, 90.0]
+
+
+def test_trim_handles_free_reflected_boxed_fixed_and_shifted_columns():
+    from scipy.sparse import csr_matrix
+
+    inf = np.inf
+    bounds = np.array(
+        [
+            [1, inf],
+            [-inf, -3],
+            [-inf, inf],
+            [-10, inf],
+            [-inf, 10],
+            [-3, 3],
+            [4, 4],
+            [-10, inf],
+            [-inf, 10],
+            [0, inf],
+        ]
+    )
+    # Only a true zero cost qualifies, even for a tiny coefficient.
+    lp = LinearProgram(
+        np.array([0.0] * 9 + [1e-12]),
+        csr_matrix(([1.0], ([0], [5])), shape=(1, 10)),
+        np.array([3.0]),
+        [],
+        [0],
+        bounds,
+        None,
+    )
+    # Reflected and shifted values in standard form. The bounded
+    # coordinate has a cap row. Fixed coordinates are omitted.
+    point = np.array([8.0, 2.0, -9.0, 8.0, 8.0, 5.0, 13.0, 14.0, 1.0])
+    hint = Estimate(np.ones(9), np.zeros(2), 1, 2, np.zeros(2), point)
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        solution = backend._solve_once(lp)
+    assert backend.last_run.certificate.valid
+    assert backend.last_run.trimmed_columns == 5
+    assert solution.values == pytest.approx([1, -3, 0, -2, 2, 2, 4, 0, 0, 1])
+
+
+def test_trim_preserves_bounded_alternate_optima_even_with_zero_prices():
+    from scipy.sparse import csr_matrix
+
+    # Neither row alone blocks reducing the two values to zero, but
+    # -u + 2v <= 0 and 2u - v <= 0 admit no nonzero positive ray.
+    lp = LinearProgram(
+        np.zeros(2),
+        csr_matrix([[-1.0, 2.0], [2.0, -1.0]]),
+        np.full(2, 2.0),
+        [],
+        [0, 1],
+        np.array([[0.0, np.inf]] * 2),
+        None,
+    )
+    hint = Estimate(np.ones(2), np.zeros(2), 1, 2, np.zeros(2), np.ones(2))
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        solution = backend._solve_once(lp)
+    assert backend.last_run.trimmed_columns == 0
+    assert backend.last_run.native_solves == 2
+    assert backend.last_run.certificate.valid
+    assert solution.values == pytest.approx([1, 1])
+
+
+@pytest.mark.parametrize("trial", ["success", "skip", "error", "infeasible", "wrong_cost"])
+def test_secondary_plan_requires_a_certificate_and_reoptimizes_on_update(trial):
+    demand = [2]
+    network = st.Network()
+    sent = st.State("sent")
+    stock = st.State("stock")
+    network.add_process("link", cost=sent, limits=[sent - stock], outputs={"power": sent})
+    network.add_process("load", inputs={"power": st.Parameter(lambda t, s: demand[0])})
+    point = np.array([2.0, 9.0])
+    hint = Estimate(np.ones(2), np.zeros(2), 1, 2, np.array([0.0, 1.0]), point)
+    secondary = {
+        "success": _Trials._trim,
+        "skip": lambda *_: None,
+        "error": RuntimeError("secondary solve failed"),
+        "infeasible": lambda *_: np.array([2.0, 1.0]),
+        "wrong_cost": lambda *_: np.array([3.0, 3.0]),
+    }[trial]
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with (
+        patch("stevfns.backends.screened.estimate", return_value=hint),
+        patch.object(_Trials, "_trim", autospec=True, side_effect=secondary) as attempted,
+    ):
+        first = network.optimize(backend=backend)
+    attempted.assert_called_once()
+    assert backend.last_run.trimmed_columns == int(trial == "success")
+    assert backend.last_run.certificate.valid
+    expected = [2, 2] if trial == "success" else [2, 9]
+    assert first.solution.values == pytest.approx(expected)
+    assert backend._deferred[1] == pytest.approx(expected)
+    demand[0] = 12
+    second = network.optimize(backend=backend)
+    assert backend.last_run.method == "updated"
+    assert backend.last_run.trimmed_columns == 0
+    assert second.objective == pytest.approx(12)
+    assert first.objective == pytest.approx(2)
+    assert first.solution.values == pytest.approx(expected)
+
+
 def test_closest_feasible_correction_can_be_suboptimal_on_the_real_objective():
     net = st.Network()
     x = st.State("power")
