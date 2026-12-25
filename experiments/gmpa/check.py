@@ -180,6 +180,15 @@ def check_disabled_square_cost() -> None:
         rate.value = value
         with np.testing.assert_raises_regex(st.UnsupportedModelError, "quadratic"):
             case.network()
+    tiny = np.finfo(np.longdouble).tiny
+    if float(tiny) == 0:
+        # Some platforms keep extra precision in a CVXPY parameter.
+        rate.value = tiny
+        if rate.value != 0:
+            with np.testing.assert_raises_regex(st.UnsupportedModelError, "quadratic"):
+                case.network()
+            with np.testing.assert_raises_regex(st.UnsupportedModelError, "peak"):
+                Expressions("unsupported", {}).cost(rate * cp.max(flow))
     for expr in (
         -1 * cp.sum(cp.square(flow)),
         0 * cp.sum(cp.power(reserve, 0.5)),

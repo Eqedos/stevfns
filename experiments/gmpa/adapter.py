@@ -169,8 +169,11 @@ class Expressions:
             or not isinstance(square.args[0], cp.Variable)
         ):
             return None
-        # No tolerance here. A genuinely quadratic cost changes the optimum.
-        if self.convert(rate) != 0:
+        # Compare before conversion to float. A nonzero extended-precision
+        # parameter can otherwise underflow to zero and hide a quadratic cost.
+        if rate.value is None or not np.isfinite(rate.value):
+            raise ValueError(f"Missing or nonfinite value for {rate.name()}")
+        if rate.value != 0:
             raise st.UnsupportedModelError("A nonzero quadratic charge requires a QP solver")
         # Retain its full domain even if the variable has no other use.
         self.convert(square.args[0])
@@ -191,6 +194,8 @@ class Expressions:
                     weight = self.convert(rate)
                     if weight < 0:
                         raise st.UnsupportedModelError("Expected a nonnegative peak charge")
+                    if not math.isfinite(weight) or (weight == 0 and rate.value != 0):
+                        raise st.UnsupportedModelError("The peak charge is outside float range")
                     return weight * self._peak(term)
                 charge = self._square_charge(term, rate)
                 if charge is not None:
