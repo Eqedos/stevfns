@@ -110,6 +110,10 @@ def test_extension_uses_block_minima_and_respects_the_hard_limit():
     assert _continue_estimate(history)
     assert not _continue_estimate(history + [0.9] * 32)
     assert not _continue_estimate([2.0] * 288 + [0.1] * 32)
+    plateau = [1.0] * 160
+    assert _continue_estimate(plateau, 96)
+    assert not _continue_estimate(plateau, 95)
+    assert not _continue_estimate(plateau * 2, 300)
 
 
 @pytest.mark.parametrize("decay", [0.0, 0.035])
@@ -158,8 +162,8 @@ def test_refine_only_when_the_gap_understates_the_error(monkeypatch, factorizati
             # Small complementarity, but the feasibility residual still
             # keeps the merit well above the desired accuracy.
             return _Direction(
-                np.array([3.4, -8.0]) / 0.995,
-                np.array([1.4, -16.0]) / 0.995,
+                np.array([3.4, -80.0]) / 0.995,
+                np.array([1.4, -160.0]) / 0.995,
                 np.array([1e-4 - 0.6, 0.0]) / 0.995,
                 np.array([1e-4 - 0.6, 0.0]) / 0.995,
                 1.0,
@@ -177,9 +181,9 @@ def test_refine_only_when_the_gap_understates_the_error(monkeypatch, factorizati
     # Subtract initialization, the first step and the step at the best point.
     extra_steps = len(factors) - 3
     if factorization == "pardiso":
-        np.testing.assert_allclose(d, [1e-4 / 4 + 1e-9 / 4, 1e-9 / 8], rtol=1e-10, atol=0)
-        np.testing.assert_allclose(q, [1e-4 / 2 + 1e-9 / 2, 1e-9 / 16], rtol=1e-10, atol=0)
-        assert extra_steps == 32
+        np.testing.assert_allclose(d, [1e-4 / 4 + 1e-9, 1e-9 / 8], rtol=1e-10, atol=0)
+        np.testing.assert_allclose(q, [1e-4 / 2 + 1e-9, 1e-9 / 16], rtol=1e-10, atol=0)
+        assert extra_steps == 64
     else:
         np.testing.assert_allclose(d, [1e-4 / 4 + 1e-9, 1e-9], rtol=1e-10, atol=0)
         np.testing.assert_allclose(q, [1e-4 / 2 + 1e-9, 1e-9], rtol=1e-10, atol=0)

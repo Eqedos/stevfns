@@ -129,12 +129,16 @@ def _start(values: Vector, unrestricted: Mask) -> Vector:
     return np.where(unrestricted, values, np.maximum(0.5, abs(values)) + 0.1)
 
 
-def _continue_estimate(history: list[float]) -> bool:
-    """Past 160 iterations, allow extra work only for a converging estimate."""
+def _continue_estimate(history: list[float], refinement: int | None = None) -> bool:
+    """Budget extra blocks for convergence or a single change in regularization."""
     count = len(history)
     if count >= 320:
         return False
     if count < 160 or count % 32:
+        return True
+    # A change of scale can temporarily worsen the merit. Give it at
+    # most two blocks to recover, still subject to the overall limit.
+    if refinement is not None and count - refinement <= 64:
         return True
     # Large LPs can be close to a useful estimate at the original cutoff.
     # Compare block minima so one noisy step cannot force a full LP solve.
@@ -170,7 +174,7 @@ def estimate(
     best = None
     score = np.inf
     goal = 1e-8 if factorization == "pardiso" else 1e-5
-    refining = False
+    refinement: int | None = None
     history: list[float] = []
     while True:
         iteration = len(history)
@@ -191,26 +195,32 @@ def estimate(
             )
             if merit <= goal:
                 break
-        # Near the solution a small complementarity gap can hide large
-        # xᵀrd or wᵀrp terms in the objective gap. With PARDISO, reduce
-        # the diagonal perturbation on the large components in that case.
-        if factorization == "pardiso" and score > 1e-5 and gap < 0.05 and merit > 3 * gap:
-            refining = True
-        patience = 32 if refining and score > 1e-5 else 6
+        # The objective gap is gap + xᵀrd + wᵀrp. The last two terms can
+        # cancel each other. Look at both magnitudes before a large price
+        # or decision amplifies a small perturbation and stalls the search.
+        if (
+            factorization == "pardiso"
+            and refinement is None
+            and score > 1e-5
+            and gap < 1.0
+            and abs(x @ rd) + abs(w @ rp) > 0.1 * gap
+        ):
+            refinement = iteration
+        patience = 64 if refinement is not None and score > 1e-5 else 6
         if best is not None and (iteration - best.iterations > patience or merit > score * 100):
             break
         history.append(merit)
-        if not _continue_estimate(history):
+        if not _continue_estimate(history, refinement):
             break
 
         positive = np.where(free, 1.0, x)
         prices = np.where(equality, 1.0, w)
         try:
-            if refining:
-                # Bound each perturbation times its current variable by
-                # 1e-9, including signed free variables and equality prices.
-                d = z / positive + 1e-9 / np.maximum(1.0, abs(x))
-                q = s / prices + 1e-9 / np.maximum(1.0, abs(w))
+            if refinement is not None:
+                # Keep the standard regularization on small entries.
+                # Bound the product with each signed component by 1e-8.
+                d = z / positive + 1e-9 / np.maximum(1.0, abs(x) / 10)
+                q = s / prices + 1e-9 / np.maximum(1.0, abs(w) / 10)
                 system.factor(d, q, 0.0)
             else:
                 system.factor(z / positive, s / prices, 1e-9, 1e-8 if gap < 0.003 else 0.0)
