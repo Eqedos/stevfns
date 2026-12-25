@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from stevfns.model import Model, Variable
-from stevfns.solution import Solution, UnsupportedModelError
+from stevfns.solution import OptimizationError, Solution, UnsupportedModelError
 
 from ._interior import Estimate, estimate
 from ._linear import LinearProgram
@@ -153,7 +153,7 @@ def _largest_component(a: csr_matrix) -> int:
 
 
 class _Trials:
-    """Disposable restrictions. An unsuccessful trial says nothing about the full LP."""
+    """Track screening and native solves. Failed restrictions never rule out a full LP."""
 
     def __init__(self, session: _LinearSession, options: dict[str, Any]) -> None:
         self.original = session.h
@@ -169,6 +169,39 @@ class _Trials:
         self.corrected = False
         self.correction_rows = 0
         self.refined = False
+
+    def full(self, session: _LinearSession) -> tuple[Solution, Certificate | None]:
+        """Confirm a borderline infeasibility on the unmodified LP from a cold basis."""
+        h = session.h
+        start = h.getRunTime()
+        self.solves += 1
+        try:
+            return session.solve(), None
+        except OptimizationError as exc:
+            if (
+                exc.status != "infeasible"
+                or not 0 < h.getInfo().max_primal_infeasibility <= 1e-7
+            ):
+                raise
+        finally:
+            self.elapsed += h.getRunTime() - start
+
+        # Postsolve can leave a nearly feasible basis that simplex cannot
+        # repair at 1e-9. Discard it before retrying at the same tolerances.
+        status, presolve = h.getOptionValue("presolve")
+        session._check(status)
+        session._check(h.clearSolver())
+        session._check(h.setOptionValue("presolve", "off"))
+        start = h.getRunTime()
+        self.solves += 1
+        result = session.solve()
+        self.elapsed += h.getRunTime() - start
+        session._check(h.setOptionValue("presolve", presolve))
+        assert result.duals is not None
+        check = _certificate(session.lp, np.asarray(result.values), np.asarray(result.duals))
+        if not check.valid:
+            raise OptimizationError("invalid_solution", "Uncertified solution after retry")
+        return result, check
 
     def _minimize(
         self,
@@ -571,16 +604,13 @@ class ScreenedHighsBackend(HighsBackend):
             if hint is not None:
                 attempt = trials.solve(form, hint)
 
+        certificate: Certificate | None
         if attempt is not None:
             solution, certificate = attempt
             self._deferred = trials.deferred
             method = "screened"
         else:
-            start = session.h.getRunTime()
-            solution = session.solve()
-            trials.elapsed += session.h.getRunTime() - start
-            trials.solves += 1
-            certificate = None
+            solution, certificate = trials.full(session)
             method = "updated" if reused else ("fallback" if eligible else "direct")
         self.last_run = ScreeningStats(
             method,

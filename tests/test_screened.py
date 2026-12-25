@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -10,6 +11,7 @@ import pytest
 import stevfns as st
 from stevfns.backends._interior import Estimate
 from stevfns.backends._linear import assemble
+from stevfns.backends.highs import _LinearSession
 from stevfns.backends.screened import _certificate, _Trials
 
 pytest.importorskip("highspy")
@@ -28,6 +30,74 @@ def dispatch(load, capacity=3):
     network.add_process("backup", cost=10 * output, outputs={"power": output})
     network.add_process("load", inputs={"power": st.Parameter(lambda t, s: load[0])})
     return network
+
+
+def test_near_feasible_retry_keeps_tolerances_and_reoptimizes_on_reuse(monkeypatch):
+    demand = [5]
+    network = dispatch(demand)
+    backend = st.ScreenedHighsBackend()
+    original = _LinearSession.solve
+    modes = []
+
+    def borderline(session):
+        h = session.h
+        modes.append(h.getOptionValue("presolve")[1])
+        assert h.getOptionValue("primal_feasibility_tolerance")[1] == 1e-9
+        if len(modes) == 1:
+            monkeypatch.setattr(
+                h, "getInfo", lambda: SimpleNamespace(max_primal_infeasibility=2e-9)
+            )
+            raise st.OptimizationError("infeasible")
+        return original(session)
+
+    monkeypatch.setattr(_LinearSession, "solve", borderline)
+    first = network.optimize(backend=backend)
+    assert backend.last_run.method == "direct"
+    assert backend.last_run.native_solves == 2
+    assert backend.last_run.certificate.valid
+    demand[0] = 7
+    second = network.optimize(backend=backend)
+    assert backend.last_run.method == "updated"
+    assert backend.last_run.native_solves == 1
+    assert backend.last_run.certificate is None
+    assert modes == ["choose", "off", "choose"]
+    assert second.objective == pytest.approx(first.objective + 20)
+
+
+def test_near_feasible_retry_requires_an_independent_certificate(monkeypatch):
+    backend = st.ScreenedHighsBackend()
+    original = _LinearSession.solve
+
+    def bad_prices(session):
+        if session.h.getOptionValue("presolve")[1] != "off":
+            monkeypatch.setattr(
+                session.h, "getInfo", lambda: SimpleNamespace(max_primal_infeasibility=1e-8)
+            )
+            raise st.OptimizationError("infeasible")
+        result = original(session)
+        return replace(result, duals=tuple(0.0 for _ in result.duals))
+
+    monkeypatch.setattr(_LinearSession, "solve", bad_prices)
+    with pytest.raises(st.OptimizationError, match="invalid_solution"):
+        dispatch([5]).optimize(backend=backend)
+    assert backend._session is None
+
+
+@pytest.mark.parametrize(("error", "status"), [(1e-3, "infeasible"), (1e-9, "limit")])
+def test_full_solve_does_not_retry_clear_failures(monkeypatch, error, status):
+    backend = st.ScreenedHighsBackend()
+
+    def fail(session):
+        monkeypatch.setattr(
+            session.h, "getInfo", lambda: SimpleNamespace(max_primal_infeasibility=error)
+        )
+        raise st.OptimizationError(status)
+
+    with patch.object(_LinearSession, "solve", autospec=True, side_effect=fail) as solve:
+        with pytest.raises(st.OptimizationError, match=status):
+            dispatch([5]).optimize(backend=backend)
+        solve.assert_called_once()
+    assert backend._session is None
 
 
 def test_screen_and_update_preserve_rows_bounds_prices_and_constants():

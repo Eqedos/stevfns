@@ -122,6 +122,11 @@ complementarity products. All four errors must be at most 1e-7 in the
 unscaled LP. On failure it solves the unrestricted LP with HiGHS.
 Piecewise rules also get a check against the original objective and
 constraints. The native primal and dual feasibility tolerances are 1e-9.
+If the full solve reports infeasibility with a positive maximum primal
+violation of at most 1e-7, the screened backend discards the basis and
+retries the original LP once with presolve off. This can resolve a
+rounding error when HiGHS reconstructs a solution after presolve. The
+retry uses the same tolerances and must pass the full certificate.
 
 Some large models need more than 160 interior iterations to identify a
 useful restriction. At that point the estimator can continue in blocks of
@@ -136,7 +141,8 @@ Reuse the backend for cost and right-hand side changes. Inspect
 `backend.last_run.method` after a nonconstant solve to see whether screening
 succeeded (`screened`), the full LP ran directly (`direct`), a screen
 failed (`fallback`), or an existing LP was reoptimized (`updated`).
-`last_run.certificate` describes a successful screen. Compare end-to-end
+`last_run.certificate` describes a successful screen or a certified full
+retry. Compare end-to-end
 times on your cases, since estimating a solution can cost more than a
 direct solve and a fallback pays for both.
 

@@ -66,6 +66,8 @@
   include all eligible decisions touching the expanded row set.
   Preserve the original estimate and prices when refining feasibility.
   Retry the original point if the refined proposal fails certification.
+  When confirming a borderline HiGHS infeasibility, discard the old basis,
+  keep the original tolerances and independently certify the full retry.
   Run `uv run --locked --extra screened pytest` to exercise nested dissection.
   Keep PARDISO optional and reuse its symbolic analysis only within a fixed
   Newton pattern. Test both factorizations with `uv run --locked --extra
