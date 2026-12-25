@@ -266,12 +266,17 @@ class _Trials:
         lower = np.where(form.free, -np.inf, 0.0)
         # Widen the restricted feasible region on retries. These guesses never
         # change the original LP or its native fallback session.
-        # With tighter estimates even a nonbinding slack can have a tiny
-        # ratio when both it and its price approach zero. Allow a wider retry.
-        thresholds = (1e-5, 1e-7, 1e-10) if hint.prices is not None else (1e-5, 1e-6, 1e-7)
-        for threshold in thresholds:
+        # A slack and its price can both approach zero. Their ratio can
+        # incorrectly label even a nonbinding inequality as an equality.
+        # On the last PARDISO trial, keep only genuine equalities.
+        thresholds = (
+            ((1e-5, 1e-5), (1e-7, 1e-7), (1e-10, 0.0))
+            if hint.prices is not None
+            else ((1e-5, 1e-5), (1e-6, 1e-6), (1e-7, 1e-7))
+        )
+        for threshold, margin in thresholds:
             keep = form.free | (hint.variables > threshold)
-            binding = form.equality | (hint.slacks < threshold)
+            binding = form.equality | (hint.slacks < margin) if margin else form.equality
             self.columns = int(keep.sum())
             values = self._minimize(a[:, keep], c[keep], lower[keep], b, binding)
             if values is None:

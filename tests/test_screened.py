@@ -164,6 +164,23 @@ def test_wider_retry_recovers_a_small_positive_column_before_fallback():
     assert backend.last_run.method == "screened"
 
 
+def test_wider_retry_releases_false_bindings_and_preserves_the_actual_limits():
+    x = st.State("x")
+    net = st.Network()
+    net.add_process("supply", cost=x, limits=[x - 3, 2 - x])
+    direct = net.optimize(backend=st.HighsBackend())
+    # The hint has correctly selected x but cannot be right about both
+    # inequalities binding. Both still matter after dropping the guess.
+    hint = Estimate(np.ones(1), np.zeros(2), 1, 1, np.array(direct.solution.duals))
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        result = net.optimize(backend=backend)
+    assert result.objective == direct.objective == pytest.approx(2)
+    assert backend.last_run.method == "screened"
+    assert backend.last_run.certificate.valid
+    assert backend.last_run.native_solves == 3
+
+
 def test_pardiso_prices_and_repeated_updates_match_direct_highs():
     pytest.importorskip("pydiso")
     demand = [5]
