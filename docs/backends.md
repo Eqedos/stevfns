@@ -156,7 +156,11 @@ Compare several settings on the target machine. The library leaves global
 thread settings alone.
 
 PARDISO reuses the sparse analysis across iterations and rescales the
-system before each numerical factorization. The more accurate estimate
+system before each numerical factorization. When complementarity is
+small but residuals or the objective gap remain large, the estimator
+reduces the diagonal regularization for large decisions and prices.
+It allows up to 32 steps without a better estimate during this refinement,
+within the same overall iteration limit. The resulting estimate
 can supply candidate prices. They must pass all four checks above and
 have dual infeasibility at most 1e-9. HiGHS still solves for the decisions.
 When prices pass immediately, the first compatible parameter update

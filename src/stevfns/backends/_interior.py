@@ -170,6 +170,7 @@ def estimate(
     best = None
     score = np.inf
     goal = 1e-8 if factorization == "pardiso" else 1e-5
+    refining = False
     history: list[float] = []
     while True:
         iteration = len(history)
@@ -190,7 +191,13 @@ def estimate(
             )
             if merit <= goal:
                 break
-        if best is not None and (iteration - best.iterations > 6 or merit > score * 100):
+        # Near the solution a small complementarity gap can hide large
+        # xᵀrd or wᵀrp terms in the objective gap. With PARDISO, reduce
+        # the diagonal perturbation on the large components in that case.
+        if factorization == "pardiso" and score > 1e-5 and gap < 0.05 and merit > 3 * gap:
+            refining = True
+        patience = 32 if refining and score > 1e-5 else 6
+        if best is not None and (iteration - best.iterations > patience or merit > score * 100):
             break
         history.append(merit)
         if not _continue_estimate(history):
@@ -199,7 +206,14 @@ def estimate(
         positive = np.where(free, 1.0, x)
         prices = np.where(equality, 1.0, w)
         try:
-            system.factor(z / positive, s / prices, 1e-9, 1e-8 if gap < 0.003 else 0.0)
+            if refining:
+                # Bound each perturbation times its current variable by
+                # 1e-9, including signed free variables and equality prices.
+                d = z / positive + 1e-9 / np.maximum(1.0, abs(x))
+                q = s / prices + 1e-9 / np.maximum(1.0, abs(w))
+                system.factor(d, q, 0.0)
+            else:
+                system.factor(z / positive, s / prices, 1e-9, 1e-8 if gap < 0.003 else 0.0)
             step = _Step(system, free, equality, positive, prices, z, s, rd, rp)
             direction = step.correct(gap, count)
         except (RuntimeError, FloatingPointError):

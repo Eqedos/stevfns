@@ -135,6 +135,57 @@ def test_only_a_progressing_estimate_gets_extra_steps(monkeypatch, decay):
         assert calls < 160
 
 
+@pytest.mark.parametrize("factorization", ["superlu", "pardiso"])
+def test_refine_only_when_the_gap_understates_the_error(monkeypatch, factorization):
+    # Isolate the estimator policy from the numerical library. A free
+    # variable and an equality multiplier are deliberately negative.
+    factors = []
+
+    class System:
+        size = 4
+
+        def __init__(self, *args):
+            pass
+
+        def factor(self, d, q, regularization, pivot=0.0):
+            factors.append((d + regularization, q + regularization))
+
+        def solve(self, *args):
+            return np.zeros(2), np.zeros(2)
+
+    def stalled_step(self, gap, count):
+        if len(factors) == 2:
+            # Small complementarity, but the feasibility residual still
+            # keeps the merit well above the desired accuracy.
+            return _Direction(
+                np.array([3.4, -8.0]) / 0.995,
+                np.array([1.4, -16.0]) / 0.995,
+                np.array([1e-4 - 0.6, 0.0]) / 0.995,
+                np.array([1e-4 - 0.6, 0.0]) / 0.995,
+                1.0,
+                1.0,
+            )
+        return _Direction(*(np.zeros(2) for _ in range(4)), 1.0, 1.0)
+
+    monkeypatch.setattr("stevfns.backends._interior.NewtonSystem", System)
+    monkeypatch.setattr(_Step, "correct", stalled_step)
+    mask = np.array([False, True])
+    hint = estimate(csr_matrix((2, 2)), np.zeros(2), np.zeros(2), mask, mask, factorization)
+    assert hint is not None
+    assert hint.iterations == 1
+    d, q = factors[2]
+    # Subtract initialization, the first step and the step at the best point.
+    extra_steps = len(factors) - 3
+    if factorization == "pardiso":
+        np.testing.assert_allclose(d, [1e-4 / 4 + 1e-9 / 4, 1e-9 / 8], rtol=1e-10, atol=0)
+        np.testing.assert_allclose(q, [1e-4 / 2 + 1e-9 / 2, 1e-9 / 16], rtol=1e-10, atol=0)
+        assert extra_steps == 32
+    else:
+        np.testing.assert_allclose(d, [1e-4 / 4 + 1e-9, 1e-9], rtol=1e-10, atol=0)
+        np.testing.assert_allclose(q, [1e-4 / 2 + 1e-9, 1e-9], rtol=1e-10, atol=0)
+        assert extra_steps == 6
+
+
 def test_pardiso_import_is_optional_and_local_to_its_factorization():
     matrix = csr_matrix([[2.0]])
     mask = np.zeros(1, dtype=bool)
