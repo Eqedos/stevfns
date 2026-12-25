@@ -202,9 +202,12 @@ estimated values. If a change disturbs another balance or limit, the next
 trial includes that row and its eligible decisions. If a local correction
 fails or reaches 12 rounds, the solver can retry on all rows with a wider
 set of decisions. This last correction uses a tighter primal tolerance
-of 5e-10 to leave room for rounding. Each proposed point gets up to 2,000
-simplex iterations for corrections, subject to the overall screening
-budget. The local rounds leave at least half available for the wider retry.
+of 5e-10 to leave room for rounding. Each proposed point gets up to 1,000
+simplex iterations for local corrections. The wider retry can use any
+remaining iterations plus one iteration per 200 standard-form variables,
+with a minimum of 1,000 and a maximum of 10,000 reserved iterations.
+All attempts share the overall screening budget.
+
 A small change alone says nothing about economic optimality.
 The adjusted decisions and estimated prices must pass the same checks
 on the original objective, constraints and bounds, including the 1e-9

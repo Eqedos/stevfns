@@ -405,9 +405,14 @@ class _Trials:
         residual = form.b - form.a @ x
         rows = violated(residual)
         needs_change = bool(rows.any())
-        stop = max(0, self.remaining - 2000)
-        # Each trial starts at the same point. Reserve half the pivot
-        # budget for a wider correction on all rows. A slightly tighter
+        # Local retries spend up to 1,000 pivots in total. A retry on
+        # every row starts from scratch, and even a small proportion of
+        # disturbed balances can require thousands of pivots on a large
+        # LP. Scale its reserve up to 0.5% of the columns, with a hard
+        # cap so the economic trials keep most of the available work.
+        retry = min(10_000, max(1000, len(x) // 200))
+        stop = max(0, self.remaining - 1000 - retry)
+        # Each trial starts at the same point. A slightly tighter
         # tolerance there leaves room for rounding when adding the move
         # back to a large flow. A zero move cannot benefit from a retry.
         for wider in (False, True):
@@ -416,7 +421,7 @@ class _Trials:
             if wider or not needs_change:
                 rows[:] = True
             allowed = form.free | (hint.variables > (1e-7 if wider else 1e-5))
-            reserve = 0 if wider else 1000
+            reserve = 0 if wider else retry
             for _ in range(1 if wider else 12):
                 budget = self.remaining - stop - reserve
                 if budget <= 0:

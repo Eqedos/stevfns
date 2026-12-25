@@ -10,7 +10,7 @@ import pytest
 
 import stevfns as st
 from stevfns.backends._interior import Estimate
-from stevfns.backends._linear import assemble
+from stevfns.backends._linear import LinearProgram, assemble
 from stevfns.backends.highs import _LinearSession
 from stevfns.backends.screened import _certificate, _Trials
 
@@ -342,6 +342,34 @@ def test_retry_moves_a_previously_screened_flow_and_reserves_iterations():
     assert not local.kwargs["tighter_primal"]
     assert 1000 <= wider.kwargs["pivot_limit"] <= 2000
     assert wider.kwargs["tighter_primal"]
+
+
+def test_large_problem_reserves_enough_iterations_to_finish_a_wider_correction():
+    from scipy import sparse
+
+    # One pivot per missing unit. The first attempt runs out of pivots
+    # one row from completion. The wider retry must start from scratch.
+    n, m = 250_000, 1001
+    lp = LinearProgram(
+        np.zeros(n),
+        sparse.eye(m, n, format="csr"),
+        np.ones(m),
+        list(range(m)),
+        [],
+        np.broadcast_to([0.0, np.inf], (n, 2)),
+        None,
+    )
+    point = np.zeros(n)
+    point[:m] = 1 - 1e-6
+    hint = Estimate(point.copy(), np.zeros(m), 1, m, np.zeros(m), point)
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        result = backend._solve_once(lp)
+    assert backend.last_run.corrected_estimate
+    assert backend.last_run.native_solves == 2
+    assert backend.last_run.certificate.valid
+    assert result.values[:m] == pytest.approx(np.ones(m), abs=1e-10)
+    assert not any(result.values[m:])
 
 
 def test_closest_feasible_correction_can_be_suboptimal_on_the_real_objective():
