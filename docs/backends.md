@@ -112,8 +112,10 @@ result contains the original decisions, expressions and row prices.
 Screening targets sparse LPs with at least `min_columns` connected
 decisions (default 25,000). Independent small problems and dense LPs go
 directly to HiGHS. The interior iteration proposes columns to keep and
-limits that may bind. HiGHS solves a restricted primal LP. If the estimated
-prices cannot certify this solution, HiGHS solves a restricted dual LP too.
+limits that may bind. HiGHS can first try a small correction to a close
+PARDISO estimate. If that step is skipped or fails its checks, HiGHS
+solves a restricted primal LP. If the estimated prices cannot certify
+this solution, HiGHS solves a restricted dual LP too.
 Before accepting a solution the backend checks every original LP row and bound, dual
 feasibility, the absolute primal-dual gap and the sum of absolute
 complementarity products. All four errors must be at most 1e-7 in the
@@ -160,7 +162,8 @@ PARDISO reuses the sparse analysis across iterations and rescales the
 system before each numerical factorization. The estimator checks how much
 primal and dual residuals each contribute to the objective gap. When those
 contributions are large relative to a small complementarity gap, it reduces
-the diagonal regularization on large decisions and prices. The estimator
+the diagonal regularization on large decisions and prices, caps the
+scaling of small diagonals and refines the linear solves. The estimator
 allows up to 64 steps without improvement during this refinement within
 the same overall iteration limit. In the last restricted primal trial,
 HiGHS can reconsider which inequalities bind. The resulting estimate
@@ -171,3 +174,12 @@ prepares the old dual basis and then solves the updated full LP. Include
 that work when measuring a series of scenarios. Check
 `backend.last_run.certified_estimate_prices` to see whether the estimate
 supplied the prices on the most recent solve.
+
+For a close estimate, HiGHS can minimize the sum of absolute changes to
+the proposed decisions. This trial keeps all rows, leaves unselected
+decisions at their estimated values and allows at most 2,000 simplex
+iterations. A small change alone says nothing about economic optimality.
+The adjusted decisions and estimated prices must pass the same checks
+on the original objective, constraints and bounds, including the 1e-9
+dual threshold. When this succeeds, `backend.last_run.corrected_estimate`
+is true and `primal_columns` counts the decisions allowed to change.

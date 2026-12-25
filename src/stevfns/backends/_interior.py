@@ -22,11 +22,12 @@ class Estimate:
     iterations: int
     system_size: int
     prices: Vector | None = None
+    point: Vector | None = None
 
 
 def _equilibrate(
     matrix: csr_matrix, rhs: Vector, cost: Vector
-) -> tuple[csr_matrix, Vector, Vector, Vector]:
+) -> tuple[csr_matrix, Vector, Vector, Vector, Vector]:
     """Apply six simultaneous infinity-norm row and column scaling passes."""
     scaled = matrix.copy()
     col = matrix.indices
@@ -46,7 +47,7 @@ def _equilibrate(
     r /= 10
     c *= 10
     scaled.data *= c[col] * r[row]
-    return scaled, rhs * r, cost * c, r
+    return scaled, rhs * r, cost * c, r, c
 
 
 def _step(x: Vector, dx: Vector) -> float:
@@ -160,7 +161,7 @@ def estimate(
     case the associated multiplier is unrestricted. The barrier is only a
     guide. Keep the best usable estimate if later steps become unstable.
     """
-    a, b, c, row_scale = _equilibrate(matrix, rhs, cost)
+    a, b, c, row_scale, column_scale = _equilibrate(matrix, rhs, cost)
     at = a.T.tocsr()
     system = NewtonSystem(a, free, equality, factorization)
     system.factor((~free).astype(float), (~equality).astype(float), 1e-6)
@@ -192,6 +193,7 @@ def estimate(
                 iteration,
                 system.size,
                 w * row_scale if factorization == "pardiso" else None,
+                x * column_scale if factorization == "pardiso" else None,
             )
             if merit <= goal:
                 break

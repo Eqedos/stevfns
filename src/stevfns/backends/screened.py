@@ -53,6 +53,7 @@ class ScreeningStats:
     auxiliary_columns: int = 0
     auxiliary_rows: int = 0
     certified_estimate_prices: bool = False
+    corrected_estimate: bool = False
 
 
 def _certificate(lp: LinearProgram, x: Vector, w: Vector) -> Certificate:
@@ -163,21 +164,38 @@ class _Trials:
         self.remaining = max(2000, len(self.lp.cost))
         self.basis: Any = None
         self.deferred: tuple[LinearProgram, Vector] | None = None
+        self.corrected = False
 
     def _minimize(
-        self, a: csr_matrix, c: Vector, lower: Vector, b: Vector, equality: Mask
+        self,
+        a: csr_matrix,
+        c: Vector,
+        lower: Vector,
+        b: Vector,
+        equality: Mask,
+        *,
+        upper: Vector | None = None,
+        pivot_limit: int | None = None,
+        presolve: bool = True,
+        save_basis: bool = False,
     ) -> Vector | None:
-        """Solve min cᵀx, Ax ≤ b with the indicated equalities and lower bounds."""
+        """Solve min cᵀx, Ax ≤ b with the indicated equalities and bounds."""
         if self.remaining <= 0 or not len(c):
             return None
         hs = self.hs
         h = hs.Highs()
         ok = hs.HighsStatus.kOk
-        options = {**self.options, "presolve": "on", "simplex_iteration_limit": self.remaining}
+        limit = self.remaining if pivot_limit is None else min(self.remaining, pivot_limit)
+        options = {
+            **self.options,
+            "presolve": "on" if presolve else "off",
+            "simplex_iteration_limit": limit,
+        }
         for key, value in options.items():
             if h.setOptionValue(key, value) != ok:
                 return None
-        upper = np.full(len(c), np.inf)
+        if upper is None:
+            upper = np.full(len(c), np.inf)
         if h.addCols(len(c), c, lower, upper, 0, [], [], []) != ok:
             return None
         lo = np.where(equality, b, -np.inf)
@@ -193,7 +211,8 @@ class _Trials:
         ):
             return None
         result = h.getSolution()
-        self.basis = h.getBasis()
+        if save_basis:
+            self.basis = h.getBasis()
         return np.asarray(result.col_value) if result.value_valid else None
 
     def _seed_update(self, form: _StandardForm, active: Mask) -> None:
@@ -249,6 +268,7 @@ class _Trials:
                 np.where(form.equality[active], -np.inf, 0.0),
                 c,
                 tight,
+                save_basis=True,
             )
             if prices is None:
                 continue
@@ -261,7 +281,73 @@ class _Trials:
                 return w, check
         return None
 
+    def _certify_prices(
+        self, form: _StandardForm, x: Vector, prices: Vector
+    ) -> tuple[Solution, Certificate] | None:
+        """Test prices after removing caps and restoring all original bounds."""
+        original = form.recover(x)
+        w = prices[: len(self.lp.rhs)]
+        check = _certificate(self.lp, original, w)
+        if not (check.valid and check.dual <= 1e-9):
+            return None
+        # A trial basis need not be dual feasible on the original LP.
+        # Prepare a dual basis only on reuse. Updates mutate rhs in place.
+        self.deferred = (replace(self.lp, rhs=self.lp.rhs.copy()), x)
+        return Solution(tuple(original.tolist()), "highs-screened", tuple(w.tolist())), check
+
+    def _correct(
+        self, form: _StandardForm, hint: Estimate
+    ) -> tuple[Solution, Certificate] | None:
+        """Try a short HiGHS solve for the smallest feasible change to a close point.
+
+        Write x = x₀ + p - n, with p, n ≥ 0. Minimize sum(p + n) so the
+        zero correction starts dual feasible. Keep all rows and freeze the
+        unselected columns at x₀. This objective measures distance only.
+        Optimality still requires a certificate for the original objective.
+        """
+        if hint.point is None or hint.prices is None:
+            return None
+        from scipy import sparse
+
+        x = hint.point
+        w = hint.prices[: len(self.lp.rhs)]
+        before = _certificate(self.lp, form.recover(x), w)
+        if (
+            before.dual > 1e-9
+            or max(before.gap, before.primal, before.complementarity) > 1e-4
+            or (x[~form.free] < 0).any()
+        ):
+            return None
+        keep = form.free | (hint.variables > 1e-5)
+        self.columns = n = int(keep.sum())
+        if not n:
+            return None
+        a = form.a[:, keep]
+        # For nonnegative variables n ≤ x₀ is sufficient. An optimal
+        # correction never increases and decreases the same variable.
+        upper = np.full(2 * n, np.inf)
+        upper[n:] = np.where(form.free[keep], np.inf, x[keep])
+        step = self._minimize(
+            sparse.hstack((a, -a), format="csr"),
+            np.ones(2 * n),
+            np.zeros(2 * n),
+            form.b - form.a @ x,
+            form.equality,
+            upper=upper,
+            pivot_limit=2000,
+            presolve=False,
+        )
+        if step is None:
+            return None
+        candidate = x.copy()
+        candidate[keep] += step[:n] - step[n:]
+        return self._certify_prices(form, candidate, hint.prices)
+
     def solve(self, form: _StandardForm, hint: Estimate) -> tuple[Solution, Certificate] | None:
+        corrected = self._correct(form, hint)
+        if corrected is not None:
+            self.corrected = True
+            return corrected
         a, b, c = form.a, form.b, form.c
         lower = np.where(form.free, -np.inf, 0.0)
         # Widen the restricted feasible region on retries. These guesses never
@@ -283,25 +369,15 @@ class _Trials:
                 continue
             x = np.zeros_like(c)
             x[keep] = values
-            original = form.recover(x)
-            # A full LP price vector can already certify this HiGHS optimum.
-            # Discard cap prices and test it in the original units, including
-            # reduced costs on every omitted column and every free variable.
             if hint.prices is not None:
-                w = hint.prices[: len(self.lp.rhs)]
-                check = _certificate(self.lp, original, w)
-                if check.valid and check.dual <= 1e-9:
-                    # An optimal restricted primal basis can still be dual
-                    # infeasible on the full LP. Prepare a dual basis only if
-                    # the caller reuses this LP. Updates mutate rhs in place.
-                    self.deferred = (replace(self.lp, rhs=self.lp.rhs.copy()), x)
-                    return Solution(
-                        tuple(original.tolist()), "highs-screened", tuple(w.tolist())
-                    ), check
+                certified = self._certify_prices(form, x, hint.prices)
+                if certified is not None:
+                    return certified
             # The primal restriction's own prices may misprice omitted columns.
             priced = self.price(self.lp, form, x)
             if priced is not None:
                 w, check = priced
+                original = form.recover(x)
                 return Solution(
                     tuple(original.tolist()), "highs-screened", tuple(w.tolist())
                 ), check
@@ -438,5 +514,6 @@ class ScreenedHighsBackend(HighsBackend):
             trials.elapsed,
             certificate,
             certified_estimate_prices=trials.deferred is not None,
+            corrected_estimate=trials.corrected,
         )
         return solution

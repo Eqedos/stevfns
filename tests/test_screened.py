@@ -130,6 +130,53 @@ def test_only_certified_prices_can_defer_the_dual_solve(price):
     assert first.objective == pytest.approx(4)
 
 
+@pytest.mark.parametrize("error", [-2e-5, 2e-5])
+def test_correction_restores_bounds_and_preserves_the_first_result_on_update(error):
+    demand = [2]
+    net = st.Network()
+    lot = st.State("lot", lower=1, upper=5)
+    net.add_process("source", cost=2 * lot, outputs={"goods": lot})
+    net.add_process("load", inputs={"goods": st.Parameter(lambda t, s: demand[0])})
+    # Standard form subtracts 1 from the lot and adds an upper bound row.
+    point = np.array([1 + error])
+    hint = Estimate(np.ones(1), np.array([0.0, 3.0]), 2, 1, np.array([2.0, 0.0]), point)
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        result = net.optimize(backend=backend)
+    assert backend.last_run.corrected_estimate
+    assert backend.last_run.certified_estimate_prices
+    assert backend.last_run.native_solves == 1
+    assert backend.last_run.certificate.valid
+    assert result.solution.duals == pytest.approx([2])
+    assert result.solution.values == pytest.approx([2], abs=1e-10)
+    assert point[0] == 1 + error
+    demand[0] = 4
+    assert net.optimize(backend=backend).objective == pytest.approx(8)
+    assert backend.last_run.method == "updated"
+    assert not backend.last_run.corrected_estimate
+    assert result.objective == pytest.approx(4)
+
+
+def test_closest_feasible_correction_can_be_suboptimal_on_the_real_objective():
+    net = st.Network()
+    x = st.State("power")
+    net.add_process("cheap", cost=x, outputs={"power": x})
+    net.add_process("expensive", cost=9 * x, outputs={"power": x})
+    net.add_process("load", inputs={"power": 4})
+    # The zero correction is feasible, but leaves positive output on a
+    # column with strictly positive reduced cost. Retry the economic LP.
+    hint = Estimate(
+        np.array([1.0, 0.0]), np.zeros(1), 1, 1, np.ones(1), np.array([4 - 1e-6, 1e-6])
+    )
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        result = net.optimize(backend=backend)
+    assert backend.last_run.native_solves == 2
+    assert not backend.last_run.corrected_estimate
+    assert backend.last_run.certificate.valid
+    assert result.solution.values == pytest.approx([4, 0], abs=1e-10)
+
+
 def test_failed_basis_preparation_still_reoptimizes_the_updated_lp():
     demand = [5]
     network = dispatch(demand)
@@ -258,7 +305,8 @@ def test_small_or_rowless_models_go_directly_to_highs_and_discrete_is_rejected()
         net.optimize(backend=backend)
 
 
-def test_signed_bounds_recover_values_prices_and_update_basis():
+@pytest.mark.parametrize("correction", [False, True])
+def test_signed_bounds_recover_values_prices_and_update_basis(correction):
     data = {"price": 2.0, "load": 9.25}
     lot = st.State("lot", lower=-2, upper=5)
     returns = st.State("returns", lower=-math.inf, upper=-1)
@@ -281,10 +329,26 @@ def test_signed_bounds_recover_values_prices_and_update_basis():
         "customer", inputs={"order": st.Parameter(lambda t, s: data["load"])}, times=[2]
     )
     backend = st.ScreenedHighsBackend(min_columns=0)
-    first = net.optimize(backend=backend)
+    if correction:
+        # Lot has a cap, returns are reflected, contract is fixed and the
+        # free delivery column must move even with a zero activity hint.
+        hint = Estimate(
+            np.array([1.0, 0.0, 1.0, 0.0]),
+            np.zeros(3),
+            2,
+            1,
+            np.array([6.0, 7.0, 4.0]),
+            np.array([7.0, 0.0, 7.0, 9.25 + 1e-6]),
+        )
+        with patch("stevfns.backends.screened.estimate", return_value=hint):
+            first = net.optimize(backend=backend)
+    else:
+        first = net.optimize(backend=backend)
     assert backend.last_run.method == "screened"
     assert backend.last_run.certificate.valid
-    assert backend._session.h.getBasis().valid
+    assert backend.last_run.corrected_estimate is correction
+    if not correction:
+        assert backend._session.h.getBasis().valid
     assert first.solution.values == pytest.approx([5, -1, 1.25, 4, 9.25])
     assert first.solution.duals == pytest.approx([6, 7])
     for solver in [st.HighsBackend(), st.SciPyBackend(), st.CVXPYBackend()]:

@@ -52,6 +52,8 @@
 - Treat interior estimates as hints. Check screened solutions against every
   original row, column and bound, including dual feasibility, objective gap
   and complementarity. Fall back to the full LP if certification fails.
+  A correction LP only proposes a plan. Certify the economic objective and
+  original prices independently and never reuse the correction basis.
   Run `uv run --locked --extra screened pytest` to exercise nested dissection.
   Keep PARDISO optional and reuse its symbolic analysis only within a fixed
   Newton pattern. Test both factorizations with `uv run --locked --extra
