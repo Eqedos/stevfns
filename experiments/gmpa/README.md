@@ -216,6 +216,24 @@ to 1e-9. Use `optimize_s` to include the interior estimate, all HiGHS calls
 and the full optimality check. The `highs_s` field counts only time spent
 inside HiGHS, including unsuccessful trials.
 
+### Lower memory use for fresh LPs
+
+Add `--stream` to a fresh `--backend screened` run to compile one asset at
+a time. The importer places each asset in STEVFNs and keeps its sparse
+coefficients. All assets, network links and periods participate in one
+optimization. The program checks every assembled row and bound, then
+replays the decisions on the original GMPA assets.
+
+```sh
+uv run --locked --extra screened python experiments/gmpa/benchmark.py "$source_dir" sample_collab_4 2C --timesteps 2400 --backend screened --stream --defer-gc --repeat 1 --reference "$report/four-2400-source.json" --output "$report/four-2400-stream.json"
+```
+
+Use this option for affine asset rules, including supported peak charges.
+Use the standard path for `--export`, parameter updates and piecewise rules
+that require the backend to lift expressions. Multiple streamed scenarios
+require `--fresh`. In a streamed report, `translate_s` includes sparse
+compilation. Compare `total_s` across paths to include all compilation.
+
 ### Parallel CPU option
 
 On x86-64 Linux or Windows with Python 3.12 or newer you can use PARDISO

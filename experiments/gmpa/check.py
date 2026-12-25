@@ -27,8 +27,58 @@ from samples import (
     scenario_folder,
     span,
 )
+from stream import assemble_case
 
 import stevfns as st
+from stevfns.backends._linear import assemble
+
+
+def compare_assembly(case: Case) -> None:
+    """Require exactly the same row and column order on the two affine paths."""
+    network, _ = case.network()
+    model = network.compile()
+    expected = assemble(model)
+    streamed = assemble_case(case)
+    lp = streamed.lp
+    assert lp.matrix.shape == expected.matrix.shape
+    for field in ("data", "indices", "indptr"):
+        np.testing.assert_array_equal(
+            getattr(lp.matrix, field), getattr(expected.matrix, field)
+        )
+    for field in ("rhs", "cost", "bounds", "equalities", "inequalities"):
+        np.testing.assert_array_equal(getattr(lp, field), getattr(expected, field))
+    assert streamed.constant == model.objective(np.zeros(len(lp.cost)))
+    if find_spec("highspy"):
+        backend = st.ScreenedHighsBackend(min_columns=0)
+        values, _, objective, error = streamed.solve(backend)
+        assert error <= 1e-6
+        assert max(streamed.audit(case, values, objective)) < 1e-6
+        result = network.optimize(backend=st.HighsBackend())
+        assert math.isclose(objective, result.objective, rel_tol=0, abs_tol=1e-6)
+
+
+def check_streamed_cases() -> None:
+    case = fixture()
+    case.assets[0].cost += 17
+    compare_assembly(case)
+    fixed = Case(
+        [
+            Asset("supply", 3, [Endpoint("x", -7, True, 5.0)]),
+            Asset("load", 2, [Endpoint("x", -7, False, 5.0)]),
+        ],
+        {("x", -7): False},
+        lambda _: None,
+    )
+    compare_assembly(fixed)
+    fixed.assets[1].endpoints[0].expr = 6
+    with np.testing.assert_raises_regex(st.OptimizationError, "infeasible"):
+        assemble_case(fixed)
+    x = cp.Variable(nonneg=True)
+    shared = Case([Asset("one", x), Asset("two", x)], {}, lambda _: None)
+    with np.testing.assert_raises_regex(st.UnsupportedModelError, "Cross-asset"):
+        assemble_case(shared)
+    with np.testing.assert_raises(st.UnsupportedModelError):
+        assemble_case(Case([Asset("binary", cp.Variable(boolean=True))], {}, lambda _: None))
 
 
 def fixture() -> Case:
@@ -86,6 +136,7 @@ def check_decision_domains() -> None:
         demand.value = float(name)
 
     case = Case([source, order], {("goods", 0): False, ("net", 1): False}, select)
+    compare_assembly(case)
     backends = [st.SciPyBackend(), st.CVXPYBackend()]
     if find_spec("highspy"):
         backends.extend([TimedHighs(), st.ScreenedHighsBackend(min_columns=0)])
@@ -259,6 +310,7 @@ def check_partially_used_decisions() -> None:
         {("goods", 0): False},
         lambda name: None,
     )
+    compare_assembly(case)
     network, decisions = case.network()
     result = network.optimize(backend=st.SciPyBackend())
     assert len(result.states) == 3
@@ -483,6 +535,7 @@ def check_series() -> None:
             solver="choose",
             options={},
             fresh=fresh,
+            stream=False,
         )
         with patch("benchmark.load_case", side_effect=load) as loader:
             rows = measure(args, {"7": 36.0, "4": 54.0})
@@ -495,6 +548,14 @@ def check_series() -> None:
                 "direct",
                 "direct" if fresh else "updated",
             ]
+            if fresh:
+                args.stream = True
+                with patch("benchmark.load_case", side_effect=load) as loader:
+                    streamed = measure(args, {"7": 36.0, "4": 54.0})
+                assert loader.call_count == 2
+                for left, right in zip(rows, streamed, strict=True):
+                    for field in ("objective", "source_columns", "rows", "columns", "solver"):
+                        assert left[field] == right[field]
 
 
 def check_collection() -> None:
@@ -519,6 +580,7 @@ def check_export(folder: Path) -> None:
         backend="scipy",
         options={},
         fresh=False,
+        stream=False,
     )
     output = folder / "tables"
     with patch("benchmark.load_case", return_value=fixture()):
@@ -569,6 +631,7 @@ def run() -> None:
         check_export(Path(folder))
         check_single_scenario(Path(folder))
     check_distributions()
+    check_streamed_cases()
     check_decision_domains()
     check_piecewise_costs()
     check_peak_charges()

@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import sys
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
@@ -293,14 +293,24 @@ class Case:
 
     def audit(self, result: st.Result, decisions: list[Decision]) -> tuple[float, float]:
         """Replay the local solution against all original, unlifted asset rules."""
-        worst = 0.0
-        for d in decisions:
+
+        def values(d: Decision) -> np.ndarray:
             cols = [result.model.columns["base", d.process, 0, s.name] for s in d.states]
-            values = np.array([result.solution.values[c] for c in cols]).reshape(d.source.shape)
+            return np.array([result.solution.values[c] for c in cols])
+
+        return self.replay(((d.source, values(d)) for d in decisions), result.objective)
+
+    def replay(
+        self, decisions: Iterable[tuple[cp.Variable, np.ndarray]], objective: float
+    ) -> tuple[float, float]:
+        """Evaluate original assets on their exact source-shaped decisions."""
+        worst = 0.0
+        for source, raw in decisions:
+            values = raw.reshape(source.shape)
             # Check the source domain independently, then replay the actual
             # decisions, preserving any discrepancy in the flows and costs.
-            worst = max(worst, float(np.max(abs(d.source.project(values) - values))))
-            d.source.save_value(values)
+            worst = max(worst, float(np.max(abs(source.project(values) - values))))
+            source.save_value(values)
         residuals = defaultdict(list)
         for asset in self.assets:
             for e in asset.endpoints:
@@ -317,7 +327,7 @@ class Case:
             float(a.cost.value if isinstance(a.cost, cp.Expression) else a.cost)
             for a in self.assets
         )
-        gap = abs(cost - result.objective)
+        gap = abs(cost - objective)
         if not (worst < 1e-6 and gap < 1e-6):
             raise ValueError(f"Source violation {worst}, objective difference {gap}")
         return worst, gap
