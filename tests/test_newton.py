@@ -9,7 +9,7 @@ import pytest
 from scipy.sparse import csr_matrix
 
 from stevfns.backends._interior import _continue_estimate, _Direction, _Step, estimate
-from stevfns.backends._newton import NewtonSystem
+from stevfns.backends._newton import NewtonSystem, _external_order
 
 FACTORIZATIONS = [
     "superlu",
@@ -83,6 +83,18 @@ def test_sparse_ordering_retains_dense_columns_and_structural_zeros(
     assert system.size == 2 * n + 1
     if factorization == "pardiso" and hide_metis:
         assert system.ordering.pardiso.native_ordering
+
+
+def test_high_degree_variables_follow_local_blocks_without_splitting_ties():
+    pytest.importorskip("pymetis")
+    a = np.eye(200)
+    # Two common hubs and a collection of equally connected vertices.
+    # Only the two hubs fit strictly above the degree cutoff.
+    a[:2, :] = a[:, :2] = 1
+    a[2:22, 2:22] = 1
+    order = _external_order(csr_matrix(a).tocsc(), "pardiso")
+    np.testing.assert_array_equal(np.sort(order), np.arange(200))
+    assert set(order[-2:]) == {0, 1}
 
 
 def test_ordering_without_pymetis_preserves_isolated_rows(monkeypatch):

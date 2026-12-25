@@ -146,6 +146,25 @@ def _external_order(pattern: csc_matrix, factorization: Factorization) -> Indice
         metis = import_module("pymetis")
     except ImportError:
         return None if factorization == "pardiso" else _minimum_degree(graph)
+    # An investment or budget can connect thousands of local dispatch
+    # equations. Eliminating it early couples those equations to each other.
+    # Keep a small tail of the highest-degree vertices out of the recursive
+    # dissection. Limit the tail to sqrt(size) and never split a degree tie.
+    if factorization == "pardiso":
+        degree = np.diff(graph.indptr)
+        count = round(np.sqrt(size))
+        cutoff = max(np.sqrt(size), np.partition(degree, -count)[-count])
+        hubs = np.flatnonzero(degree > cutoff)
+        if len(hubs):
+            local = np.flatnonzero(degree <= cutoff)
+            subgraph = graph[local][:, local]
+            subgraph.sort_indices()
+            order = _dissect(subgraph, metis)
+            return np.concatenate((local[order], hubs[np.argsort(degree[hubs])]))
+    return _dissect(graph, metis)
+
+
+def _dissect(graph: csr_matrix, metis: Any) -> Indices:
     dtype = metis.zero_copy_dtype()
     adjacency = metis.CSRAdjacency(graph.indptr.astype(dtype), graph.indices.astype(dtype))
     order = metis.nested_dissection(adjacency, options=metis.Options(seed=42, nseps=2))[0]
