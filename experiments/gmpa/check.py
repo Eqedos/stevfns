@@ -151,6 +151,46 @@ def check_piecewise_costs() -> None:
             network.optimize(backend=st.ScreenedHighsBackend())
 
 
+def check_disabled_square_cost() -> None:
+    flow = cp.Variable(3, nonneg=True)
+    reserve = cp.Variable(2, bounds=[-4, -1])
+    rate = cp.Parameter(nonneg=True, value=0.0)
+    charge = rate * cp.sum(cp.power(flow, 2))
+    cost = 2 * cp.max(flow) + 3 * cp.sum(flow) + charge + cp.sum(cp.square(reserve)) * 0
+    demand = [1.0, 3.0, 2.0]
+    case = Case(
+        [
+            Asset("heater", cost, [Endpoint("heat", i, True, flow[i]) for i in range(3)]),
+            Asset("load", 0, [Endpoint("heat", i, False, v) for i, v in enumerate(demand)]),
+        ],
+        {("heat", i): False for i in range(3)},
+        lambda name: None,
+    )
+    network, decisions = case.network()
+    assert len(decisions) == 2
+    for backend in [st.SciPyBackend(), st.CVXPYBackend()]:
+        result = network.optimize(backend=backend)
+        assert math.isclose(result.objective, 24.0, rel_tol=0, abs_tol=1e-6)
+        assert max(case.audit(result, decisions)) < 1e-6
+        assert reserve.value.shape == (2,)
+        assert np.all((reserve.value >= -4.000001) & (reserve.value <= -0.999999))
+
+    for value in (1e-15, 0.2):
+        rate.value = value
+        with np.testing.assert_raises_regex(st.UnsupportedModelError, "quadratic"):
+            case.network()
+    for expr in (
+        -1 * cp.sum(cp.square(flow)),
+        0 * cp.sum(cp.power(reserve, 0.5)),
+        0 * cp.sum(cp.square(cp.log(reserve))),
+        0 * cp.sum(cp.square(cp.Variable(2, integer=True))),
+    ):
+        with np.testing.assert_raises(st.UnsupportedModelError):
+            Expressions("unsupported", {}).cost(expr)
+    with np.testing.assert_raises(ValueError):
+        Expressions("missing", {}).cost(cp.Parameter() * cp.sum(cp.square(flow)))
+
+
 def check_peak_charges() -> None:
     # The peak of a signed flow can be negative. Preserve its actual value
     # and support both parameter times peak and peak times constant.
@@ -442,6 +482,7 @@ def run() -> None:
     check_decision_domains()
     check_piecewise_costs()
     check_peak_charges()
+    check_disabled_square_cost()
     check_partially_used_decisions()
     check_collection()
     check_series()

@@ -157,24 +157,44 @@ class Expressions:
         self.limits.extend(value - bound for value in self.convert(peak.args[0]))
         return bound
 
+    def _square_charge(self, term, rate):
+        """Recognize only a sum of squares of an untransformed real decision."""
+        if type(term).__name__ != "Sum" or term.axis is not None:
+            return None
+        square = term.args[0]
+        if (
+            type(square).__name__ not in {"power", "PowerApprox"}
+            or not isinstance(square.p, cp.Constant)
+            or square.p.value != 2
+            or not isinstance(square.args[0], cp.Variable)
+        ):
+            return None
+        # No tolerance here. A genuinely quadratic cost changes the optimum.
+        if self.convert(rate) != 0:
+            raise st.UnsupportedModelError("A nonzero quadratic charge requires a QP solver")
+        # Retain its full domain even if the variable has no other use.
+        self.convert(square.args[0])
+        return 0.0
+
     def cost(self, expr):
-        """Lift a whole-vector peak only as an additive nonnegative charge."""
+        """Translate additive peak charges and explicitly disabled square costs."""
         if isinstance(expr, cp.max):
             return self._peak(expr)
         if type(expr).__name__ == "AddExpression":
             return _sum(self.cost(term) for term in expr.args)
         if type(expr).__name__ == "multiply" and not expr.ndim:
             left, right = expr.args
-            for peak, rate in ((left, right), (right, left)):
-                if (
-                    isinstance(peak, cp.max)
-                    and isinstance(rate, cp.Constant | cp.Parameter)
-                    and not rate.ndim
-                ):
+            for term, rate in ((left, right), (right, left)):
+                if not isinstance(rate, cp.Constant | cp.Parameter) or rate.ndim:
+                    continue
+                if isinstance(term, cp.max):
                     weight = self.convert(rate)
                     if weight < 0:
                         raise st.UnsupportedModelError("Expected a nonnegative peak charge")
-                    return weight * self._peak(peak)
+                    return weight * self._peak(term)
+                charge = self._square_charge(term, rate)
+                if charge is not None:
+                    return charge
         return self.convert(expr)
 
     def flow(self, expr, *, surplus):

@@ -158,6 +158,13 @@ Exact balance rows still require affine expressions. For example, a
 tiered cost can use `cp.sum(cp.maximum(2 * x, 3 * x - 50))`. See the
 [supported LP reformulations](../../docs/backends.md#screened-highs).
 
+Some heater definitions include an optional charge
+`rate * cp.sum(cp.power(flow, 2))`. The importer accepts this term only
+when `rate` is a scalar constant or parameter with value **exactly zero**
+and `flow` is a real continuous decision. It preserves the decision and
+its bounds. Even a tiny nonzero coefficient requires a different solver.
+Rebuild the network when changing a cost parameter.
+
 Each series starts from scratch and includes all samples, including the
 first. Further scenarios reuse the network only when their three parameter
 files match. The first timer includes reading inputs and constructing the
