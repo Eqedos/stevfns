@@ -404,9 +404,18 @@ class _Trials:
                 movement is None
                 or not np.isfinite(movement).all()
                 or np.any(movement < 0)
-                or np.any(movement > amount)
+                or np.any(movement - amount > 1e-9)
             ):
                 return None
+            # A basic value can overshoot its bound by a few ulps. A
+            # single shorter step keeps the direction and its equalities.
+            # Clamping components independently could break a stock balance.
+            over = movement > amount
+            if over.any():
+                step = (amount[over] / movement[over]).min()
+                movement = movement * np.nextafter(step, 0.0)
+                if np.any(movement > amount):
+                    return None
             change = matrix @ movement
             if (
                 not np.isfinite(change).all()

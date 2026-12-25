@@ -437,6 +437,45 @@ def test_trim_zero_cost_installations_down_to_required_peak(demand):
     assert point.tolist() == [demand, 100.0, 100.0, 90.0]
 
 
+@pytest.mark.parametrize("overstep", ["rounding", "large"])
+def test_trim_shortens_the_whole_direction_only_for_roundoff(monkeypatch, overstep):
+    from scipy.sparse import csr_matrix
+
+    stock = 45_430.5219103086
+    lp = LinearProgram(
+        np.zeros(2),
+        csr_matrix([[1.0, -1.0]]),
+        np.zeros(1),
+        [0],
+        [],
+        np.array([[0.0, np.inf]] * 2),
+        None,
+    )
+    point = np.full(2, stock)
+    hint = Estimate(np.ones(2), np.zeros(1), 1, 1, np.zeros(1), point)
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    minimize = _Trials._minimize
+
+    def solve(self, matrix, cost, *args, **kwargs):
+        if np.all(cost < 0):
+            extra = np.nextafter(stock, np.inf) if overstep == "rounding" else stock + 1e-4
+            return np.array([extra, stock])
+        return minimize(self, matrix, cost, *args, **kwargs)
+
+    monkeypatch.setattr(_Trials, "_minimize", solve)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        solution = backend._solve_once(lp)
+    assert backend.last_run.certificate.valid
+    if overstep == "rounding":
+        assert backend.last_run.trimmed_columns == 2
+        first, second = solution.values
+        assert 0 <= first <= second < 1e-9
+        assert second > 0
+    else:
+        assert backend.last_run.trimmed_columns == 0
+        assert solution.values == pytest.approx(point)
+
+
 def test_trim_handles_free_reflected_boxed_fixed_and_shifted_columns():
     from scipy.sparse import csr_matrix
 
