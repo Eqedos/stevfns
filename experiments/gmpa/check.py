@@ -10,12 +10,13 @@ from importlib.util import find_spec
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import cvxpy as cp
 import numpy as np
 import pandas as pd
-from adapter import Asset, Case, Endpoint, Expressions
+from adapter import Asset, Case, Endpoint, Expressions, load_case
 from benchmark import TimedHighs, defer_collection, highs_packages, measure, reference_targets
 from samples import (
     TABLES,
@@ -372,9 +373,88 @@ def check_logging(folder: Path) -> None:
         highs_options(path, output)
 
 
+def check_single_scenario(root: Path) -> None:
+    """Releasing the input graph must retain the original expressions and domains."""
+    folder = root / "data/case_study/budget"
+    folder.mkdir(parents=True)
+    rows = "Asset_Number,Asset_Class,Location_1,Location_2\n0,CO2_Budget,0,0\n1,plant,0,0\n"
+    (folder / "Network_Structure.csv").write_text(rows)
+    for name in ("2", "3"):
+        path = folder / name
+        path.mkdir()
+        for table in TABLES:
+            (path / table).write_text("value\n0\n")
+        params = pd.read_csv(folder / "Network_Structure.csv").assign(Asset_Type=0)
+        params.to_csv(path / "Asset_Parameters.csv", index=False)
+
+    seen = []
+
+    class Budget:
+        asset_name = "CO2_Budget"
+        cost = 0.0
+
+        def build(self):
+            self.amount = cp.Parameter()
+            for hour in (0, 1):
+                self.network.extract_node(0, "CO2", hour).attach_input_edge(self)
+
+        def extract_flow(self):
+            return self.amount
+
+        def update(self, index):
+            self.amount.value = float(self.network.scenario_name)
+
+    class Plant:
+        asset_name = "plant"
+
+        def build(self):
+            self.flow = cp.Variable(nonneg=True)
+            self.cost = -self.flow
+            for hour in (0, 1):
+                self.network.extract_node(0, "CO2", hour).attach_output_edge(self)
+
+        def update(self, index):
+            pass
+
+    class Network:
+        def __init__(self):
+            self.assets = []
+            self.system_structure_properties = {}
+            seen.append(self)
+
+        def generate_asset(self, row):
+            asset = Budget() if row.Asset_Number == 0 else Plant()
+            asset.network = self
+            self.assets.append(asset)
+
+        def update(self, location, selection, system):
+            assert selection.empty
+
+    source = SimpleNamespace(Network_STEVFNs=Network)
+    for reusable in (False, True):
+        with patch("adapter.source_network", return_value=source):
+            case = load_case(root, "budget", "2", reusable=reusable)
+        assert bool(seen[-1].assets) is reusable
+        assert bool(seen[-1].nodes) is reusable
+        assert seen[-1].system_structure_properties["simulated_timesteps"] == 2
+        net, decisions = case.network()
+        result = net.optimize(backend=st.SciPyBackend())
+        assert math.isclose(result.objective, -2.0)
+        assert max(case.audit(result, decisions)) < 1e-6
+        if reusable:
+            case.select("3")
+            result = net.optimize(backend=st.SciPyBackend())
+            assert math.isclose(result.objective, -3.0)
+            assert max(case.audit(result, decisions)) < 1e-6
+        else:
+            with np.testing.assert_raises_regex(ValueError, "single-scenario"):
+                case.select("3")
+
+
 def check_series() -> None:
-    def load(repository, case, scenario, *, timesteps):
+    def load(repository, case, scenario, *, timesteps, reusable):
         assert timesteps == 1200
+        assert reusable is (not fresh)
         sample = fixture()
         sample.select(scenario)
         return sample
@@ -478,6 +558,7 @@ def run() -> None:
         check_custom_case(Path(folder))
         check_logging(Path(folder))
         check_export(Path(folder))
+        check_single_scenario(Path(folder))
     check_distributions()
     check_decision_domains()
     check_piecewise_costs()

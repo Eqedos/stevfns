@@ -127,7 +127,13 @@ def measure(
                 backend = TimedHighs(presolve=args.presolve, solver=args.solver, **args.options)
             else:
                 backend = st.SciPyBackend()
-            case = load_case(args.repository, args.case, scenario, timesteps=args.timesteps)
+            case = load_case(
+                args.repository,
+                args.case,
+                scenario,
+                timesteps=args.timesteps,
+                reusable=not args.fresh and len(args.scenarios) > 1,
+            )
             read = perf_counter()
             network, decisions = case.network()
         else:

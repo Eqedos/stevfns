@@ -213,7 +213,7 @@ class Expressions:
         return self.convert(expr)
 
 
-@dataclass
+@dataclass(slots=True)
 class Endpoint:
     resource: str
     time: int
@@ -332,9 +332,14 @@ def source_network(repository: Path) -> ModuleType:
 
 
 def load_case(
-    repository: Path, case: str, scenario: str, *, timesteps: int | None = None
+    repository: Path,
+    case: str,
+    scenario: str,
+    *,
+    timesteps: int | None = None,
+    reusable: bool = True,
 ) -> Case:
-    """Use a trusted checkout's own CSV loaders and technology definitions."""
+    """Keep the source loader for budget changes only when requested."""
     root = repository.resolve()
     folder = case_folder(root, case)
     params = scenario_folder(folder, scenario)
@@ -352,9 +357,15 @@ def load_case(
         def attach_output_edge(self, edge):
             self.output_edges[edge] = registry.active
 
+    resources = {}
+    times = {}
+
     class Registry(source.Network_STEVFNs):
         def extract_node(self, location, kind, time):
-            key = (f"{kind}@{location}", int(time))
+            # Many hours refer to the same resource. Store each name once.
+            name = f"{kind}@{location}"
+            hour = int(time)
+            key = (resources.setdefault(name, name), times.setdefault(hour, hour))
             if key not in self.nodes:
                 self.nodes[key] = Node()
             return self.nodes[key]
@@ -370,7 +381,6 @@ def load_case(
         registry.active = i
         asset.build()
         assets.append(Asset(f"{i}:{asset.asset_name}", asset.cost))
-    times = [t for _, t in registry.nodes]
     registry.system_structure_properties["simulated_timesteps"] = max(times) - min(times) + 1
     registry.scenario_name = scenario
     # Match the source input order but propagate any missing asset parameters.
@@ -404,4 +414,17 @@ def load_case(
             assets[owner].endpoints.append(
                 Endpoint(resource, time, True, edge.extract_flow(), owner in budgets)
             )
+        if not reusable:
+            # Every endpoint now has its original CVXPY expression. Break
+            # node-edge cycles even when cyclic garbage collection is deferred.
+            node.output_edges.clear()
+            node.input_edges.clear()
+    if not reusable:
+        registry.nodes.clear()
+        registry.assets.clear()
+
+        def single_scenario(name: str) -> None:
+            raise ValueError("Reload this single-scenario case to change its budget")
+
+        return Case(assets, balances, single_scenario)
     return Case(assets, balances, select)

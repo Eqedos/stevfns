@@ -173,6 +173,10 @@ timer covers compilation, solving, independent feasibility checks and
 objective evaluation. Total time excludes imports, CSV export and the
 additional audit. Use `--fresh` to rebuild for each scenario. The JSON
 records all per-scenario times and the median total across series.
+For a single scenario or a fresh run, the importer releases the source
+graph after recording every original flow, cost and decision expression.
+Source replay still uses those expressions. When reusing a model across
+scenarios it retains the loader for subsequent budget changes.
 For large asset graphs, use `--defer-gc` to postpone Python's cyclic
 garbage collection until the end of each series. This can increase peak
 memory, especially with `--fresh`. The flag affects the local benchmark
