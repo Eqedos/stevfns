@@ -27,7 +27,9 @@
   shape and bounds, including unused components. Check source domains without
   projecting the returned values before replay.
   For streamed GMPA solves, compare the assembled LP with the full compiler.
-  Preserve row, column and coefficient order. Combine asset contributions
+  Preserve row, column and coefficient order, including the source variable
+  map. Index cost terms, unused states, limits, inputs and outputs in this
+  order within each occurrence. Combine asset contributions
   before checking fixed balances and keep the one-shot solve independent
   of update sessions.
   In the GMPA importer, accept a disabled sum of squares only after checking

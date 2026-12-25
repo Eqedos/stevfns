@@ -8,12 +8,13 @@ from dataclasses import dataclass
 
 import cvxpy as cp
 import numpy as np
-from adapter import Case
+from adapter import Asset, Case, Expressions, _sum
 from numpy.typing import NDArray
 from scipy.sparse import csr_matrix
 
 import stevfns as st
 from stevfns.backends._linear import LinearProgram, _accumulate
+from stevfns.expressions import _label, expression
 
 
 @dataclass
@@ -63,9 +64,9 @@ class _Rows:
         self.indices = array("i")
         self.indptr = array("i", [0])
 
-    def append(self, values: dict[int, float], offset: int) -> None:
+    def append(self, values: dict[int, float], columns: list[int]) -> None:
         self.data.extend(values.values())
-        self.indices.extend(offset + col for col in values)
+        self.indices.extend(columns[col] for col in values)
         self.indptr.append(len(self.data))
 
     def matrix(self, n: int) -> csr_matrix:
@@ -73,6 +74,59 @@ class _Rows:
             (np.asarray(self.data), np.asarray(self.indices), np.asarray(self.indptr)),
             shape=(len(self.indptr) - 1, n),
         )
+
+
+class _AssetRows:
+    """Index a single occurrence while visiting its cost, limits and ports."""
+
+    def __init__(self, case: Case, asset: Asset) -> None:
+        self.index: dict[str, int] = {}
+        self.states: list[st.State] = []
+        self.decisions = {}
+        rules = Expressions(asset.name, self.decisions)
+        cost = rules.cost(asset.cost)
+        endpoints = case._endpoints(asset, rules, fresh=True)
+        self.cost: dict[int, float] = {}
+        self.constant = _accumulate(expression(cost), 1.0, self.cost, self.column)
+        self.limits = []
+        for limit in rules.limits:
+            coeff: dict[int, float] = {}
+            rhs = -_accumulate(expression(limit), 1.0, coeff, self.column)
+            self.limits.append((coeff, rhs))
+
+        self.flows: dict[tuple[str, int], tuple[dict[int, float], list[float]]] = {}
+        # A process visits inputs first. Merge opposite directions at one
+        # endpoint in that order, retaining a zero after cancellation.
+        for output in (False, True):
+            for (name, time, supply), values in endpoints.items():
+                if supply != output:
+                    continue
+                if isinstance(time, bool) or not isinstance(time, int):
+                    raise TypeError("Expected integer endpoint times")
+                coeff, amounts = self.flows.setdefault((name, time), ({}, []))
+                scale = -1.0 if output else 1.0
+                value = _accumulate(expression(_sum(values)), scale, coeff, self.column)
+                if value:
+                    amounts.append(value)
+
+        # Unused vector elements have a zero coefficient in the scalar
+        # cost. Place them after cost states and before limits and ports.
+        n = len(self.states)
+        for decision in self.decisions.values():
+            for state in decision.states:
+                if state.name not in self.index:
+                    self.column(state)
+        self.order = list(range(n))
+        start = len(self.cost)
+        self.order[start:start] = range(n, len(self.states))
+
+    def column(self, state: st.State) -> int:
+        j = self.index.setdefault(state.name, len(self.index))
+        if j == len(self.states):
+            self.states.append(state)
+        elif self.states[j] is not state and self.states[j] != state:
+            raise ValueError(f"Conflicting definitions of state {state.name!r}")
+        return j
 
 
 def assemble_case(case: Case) -> Assembly:
@@ -88,46 +142,41 @@ def assemble_case(case: Case) -> Assembly:
     destination = array("i")
     amounts: list[list[float]] = []
     names = set()
+    for resource, _ in case.balances:
+        _label(resource)
     for asset in case.assets:
+        _label(asset.name)
         if asset.name in names:
             raise ValueError(f"Duplicate asset name {asset.name}")
         names.add(asset.name)
-        subset = {
-            (e.resource, e.time): case.balances[e.resource, e.time] for e in asset.endpoints
-        }
-        network, local = Case([asset], subset, case.select).network()
-        model = network.compile()
-        offset = len(costs)
-        for d in local:
+        block = _AssetRows(case, asset)
+        constants.append(block.constant)
+        columns = [0] * len(block.order)
+        for j in block.order:
+            state = block.states[j]
+            if state.kind != "continuous":
+                raise st.UnsupportedModelError("Expected continuous decisions")
+            columns[j] = len(costs)
+            bounds.extend((state.lower, state.upper))
+            costs.append(block.cost.get(j, 0.0))
+        for d in block.decisions.values():
             if d.source.id in seen:
                 raise st.UnsupportedModelError("Cross-asset variables require explicit links")
             seen.add(d.source.id)
-            columns = [offset + model.columns["base", d.process, 0, s.name] for s in d.states]
-            decisions.append((d.source, np.asarray(columns, dtype=np.intp)))
-        cost: dict[int, float] = {}
-        for rule in model.costs.values():
-            constants.append(_accumulate(rule, 1.0, cost))
-        for j, var in enumerate(model.variables):
-            if var.state.kind != "continuous":
-                raise st.UnsupportedModelError("Expected continuous decisions")
-            bounds.extend((var.state.lower, var.state.upper))
-            costs.append(cost.get(j, 0.0))
-        for row in model.rows:
-            coeff: dict[int, float] = {}
-            terms = [_accumulate(rule, 1.0, coeff) for rule in row.terms]
-            if row.kind == "limit":
-                limits.append(coeff, offset)
-                rhs.append(-math.fsum(terms))
-                continue
-            _, name, t = row.key
-            node = nodes.setdefault((name, t), len(nodes))
+            indices = [columns[block.index[s.name]] for s in d.states]
+            decisions.append((d.source, np.asarray(indices, dtype=np.intp)))
+        for coeff, bound in block.limits:
+            limits.append(coeff, columns)
+            rhs.append(bound)
+        for key, (coeff, terms) in block.flows.items():
+            node = nodes.setdefault(key, len(nodes))
             if node == len(amounts):
                 amounts.append([])
-            amounts[node].extend(x for x in terms if x)
+            amounts[node].extend(terms)
             if coeff:
-                flows.append(coeff, offset)
+                flows.append(coeff, columns)
                 destination.append(node)
-        del network, local, model
+        del block
 
     if nodes.keys() != case.balances.keys():
         raise ValueError("Original balance endpoints changed")

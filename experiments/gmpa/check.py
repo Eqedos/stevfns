@@ -35,10 +35,15 @@ from stevfns.backends._linear import assemble
 
 def compare_assembly(case: Case) -> None:
     """Require exactly the same row and column order on the two affine paths."""
-    network, _ = case.network()
+    network, decisions = case.network()
     model = network.compile()
     expected = assemble(model)
     streamed = assemble_case(case)
+    for d, (source, indices) in zip(decisions, streamed.decisions, strict=True):
+        assert source is d.source
+        np.testing.assert_array_equal(
+            indices, [model.columns["base", d.process, 0, state.name] for state in d.states]
+        )
     lp = streamed.lp
     assert lp.matrix.shape == expected.matrix.shape
     for field in ("data", "indices", "indptr"):
@@ -61,6 +66,36 @@ def check_streamed_cases() -> None:
     case = fixture()
     case.assets[0].cost += 17
     compare_assembly(case)
+    case.select("4")
+    compare_assembly(case)
+    # Unused components precede limits and flows in the scalar compiler.
+    # Inputs precede outputs even when assets enumerate their supplies first.
+    bids = cp.Variable(4, bounds=[np.array([1, 2, 0, 4]), np.array([3, 2, 8, 5])])
+    extra = cp.Variable(nonneg=True)
+    amount = cp.Parameter(value=2.0)
+    shifted = Case(
+        [
+            Asset(
+                "storage",
+                cp.maximum(cp.Constant(3.0), amount) * bids[0],
+                [
+                    Endpoint("x", 8, True, bids[2]),
+                    Endpoint("x", -2, False, extra),
+                    Endpoint("x", -2, True, extra),
+                    Endpoint("x", -2, True, bids[0]),
+                ],
+            ),
+            Asset("orders", 0, [Endpoint("x", -2, False, 2), Endpoint("x", 8, False, 5)]),
+        ],
+        {("x", -2): False, ("x", 8): False},
+        lambda _: None,
+    )
+    compare_assembly(shifted)
+    amount.value = 6.0
+    compare_assembly(shifted)
+    shifted.assets[0].cost = bids[0] * extra
+    with np.testing.assert_raises(st.UnsupportedModelError):
+        assemble_case(shifted)
     fixed = Case(
         [
             Asset("supply", 3, [Endpoint("x", -7, True, 5.0)]),
@@ -220,6 +255,7 @@ def check_disabled_square_cost() -> None:
     )
     network, decisions = case.network()
     assert len(decisions) == 2
+    compare_assembly(case)
     for backend in [st.SciPyBackend(), st.CVXPYBackend()]:
         result = network.optimize(backend=backend)
         assert math.isclose(result.objective, 24.0, rel_tol=0, abs_tol=1e-6)

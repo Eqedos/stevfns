@@ -22,6 +22,7 @@ import pandas as pd
 from samples import TABLES, case_folder, read_structure, scenario_folder
 
 import stevfns as st
+from stevfns.expressions import _number
 
 
 def _sum(terms):
@@ -33,6 +34,12 @@ def _sum(terms):
         n = len(terms) - len(terms) % 2
         terms = [terms[i] + terms[i + 1] for i in range(0, n, 2)] + terms[n:]
     return terms[0]
+
+
+def _maximum(left, right):
+    if isinstance(left, st.Expr) or isinstance(right, st.Expr):
+        return st.maximum(left, right)
+    return max(_number(left), _number(right))
 
 
 @dataclass
@@ -123,7 +130,7 @@ class Expressions:
             case "maximum":
                 # Keep the expression intact so the backend can check its
                 # direction after accounting for the sign of each endpoint.
-                maximum = np.frompyfunc(st.maximum, 2, 1)
+                maximum = np.frompyfunc(_maximum, 2, 1)
                 for other in args[1:]:
                     x = maximum(x, other)
                 return x
@@ -243,6 +250,20 @@ class Case:
     balances: dict[tuple[str, int], bool]
     select: Callable[[str], None]
 
+    def _endpoints(self, asset: Asset, rules: Expressions, *, fresh: bool) -> dict:
+        """Group flows by endpoint and direction, reading budgets once for fresh LPs."""
+        endpoints = defaultdict(list)
+        for e in asset.endpoints:
+            surplus = e.output and self.balances[e.resource, e.time]
+            if e.dynamic:
+                if not e.expr.is_constant() or e.expr.ndim:
+                    raise st.UnsupportedModelError("Expected a scalar budget")
+                flow = e.read(0, "base") if fresh else st.Parameter(e.read)
+            else:
+                flow = rules.flow(e.expr, surplus=surplus)
+            endpoints[e.resource, e.time, e.output].append(flow)
+        return endpoints
+
     def network(self) -> tuple[st.Network, list[Decision]]:
         """Place each asset once and use arrow offsets for the full trajectory."""
         network = st.Network()
@@ -259,16 +280,7 @@ class Case:
         for asset in self.assets:
             rules = Expressions(asset.name, decisions)
             cost = rules.cost(asset.cost)
-            endpoints = defaultdict(list)
-            for e in asset.endpoints:
-                surplus = e.output and self.balances[e.resource, e.time]
-                if e.dynamic:
-                    if not e.expr.is_constant() or e.expr.ndim:
-                        raise st.UnsupportedModelError("Expected a scalar budget")
-                    flow = st.Parameter(e.read)
-                else:
-                    flow = rules.flow(e.expr, surplus=surplus)
-                endpoints[e.resource, e.time, e.output].append(flow)
+            endpoints = self._endpoints(asset, rules, fresh=False)
             inputs, outputs, connections = {}, {}, {}
             for i, ((resource, time, output), flows) in enumerate(endpoints.items()):
                 port = str(i)

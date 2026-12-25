@@ -219,8 +219,9 @@ inside HiGHS, including unsuccessful trials.
 ### Lower memory use for fresh LPs
 
 Add `--stream` to a fresh `--backend screened` run to compile one asset at
-a time. The importer places each asset in STEVFNs and keeps its sparse
-coefficients. All assets, network links and periods participate in one
+a time. The importer indexes each asset's STEVFNs states as it reads
+the cost, limits and flows. It keeps the sparse coefficients and source
+variable map. All assets, network links and periods participate in one
 optimization. The program checks every assembled row and bound, then
 replays the decisions on the original GMPA assets.
 
