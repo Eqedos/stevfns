@@ -4,17 +4,22 @@ This walkthrough solves the four-country `2C` sample on a CPU, exports
 decisions and prices, and shows how to check the answer against the original
 GMPA model. You can also point the runner at a case you already have.
 
+For the faster four-thread configuration, follow [step 1](#1-set-up-two-folders)
+and [the PARDISO instructions](#optional-faster-cpu-solve). For timings and
+memory use, see [CPU benchmarks and charts](docs/gmpa/benchmarks.md).
+
 ## 1. Set up two folders
 
 Use Git and [uv](https://docs.astral.sh/uv/). Run these commands in a new
 working directory. They work in Bash and PowerShell. The solver is on
-`main`. The commands pin the GMPA inputs to the revision with the Singapore
-wind correction. Each project keeps its own Python environment.
+`main`. These commands pin both projects to the revisions used for the
+four-country benchmarks. Each project keeps its own Python environment.
 
 ```sh
 git clone --branch main --single-branch https://github.com/Eqedos/stevfns.git stevfns
+git -C stevfns switch --detach b54046a8010d44ae6b6a7017750808173951fc76
 git clone --branch dev/params-test --single-branch https://github.com/MOYA-Analytics/stevfns-gmpa.git stevfns-gmpa
-git -C stevfns-gmpa switch --detach d0696fcae99acaaf1da9517446a1e0a361718c3b
+git -C stevfns-gmpa switch --detach f5926e3d42dfdc27a16be18843a64b7f809ee11e
 cd stevfns
 uv sync --locked --extra screened
 uv run --locked --extra screened python experiments/gmpa/check.py
@@ -142,13 +147,18 @@ $env:KMP_BLOCKTIME = "0"
 $env:MKL_DYNAMIC = "FALSE"
 ```
 
-Then run this command in the same terminal with the reference from step 3.
+For a first run from the `stevfns` folder, use the command below. It
+includes the independent replay of costs, bounds and resource balances
+using the original GMPA expressions.
 
 ```sh
-uv run --locked --extra pardiso python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_collab_4 2C --timesteps 600 --backend screened --factorization pardiso --defer-gc --repeat 1 --reference benchmark-results/gmpa/four-original.json --output benchmark-results/gmpa/four-parallel.json
+uv run --locked --extra pardiso python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_collab_4 2C --timesteps 600 --backend screened --factorization pardiso --defer-gc --repeat 1 --output benchmark-results/gmpa/four-parallel.json
 ```
 
-Compare `total_s` with the checked run above. Run one benchmark at a time.
+For a separate comparison with the independent optimum from step 3,
+append `--reference benchmark-results/gmpa/four-original.json` and use
+a new output filename. Compare `total_s` with the checked run above.
+Run one benchmark at a time.
 If other work is keeping the CPU busy, try one or two MKL threads.
 If you need the output tables,
 add `--export benchmark-results/gmpa/four-parallel-tables`. The JSON records
@@ -159,18 +169,20 @@ thread settings.
 
 ## 4. Change the case or horizon
 
-- **More time steps** — For the supplied 25-year samples, use 600, 1200
-  or 2400 on both commands for one, two or four sampled days per year.
-  The loader treats the one-year Thailand and Vietnam demand profiles
-  differently from the 25-year files. See the [sampling notes](experiments/gmpa/README.md#run-the-25-year-samples).
+- **More time steps** — Each additional 600 steps adds one complete
+  24-hour day in each of the 25 planning years. Use 600, 1,200 or 2,400
+  for one, two or four sampled days per year. Use plain integers on the
+  command line, such as `--timesteps 8400`. A reference must use the same
+  horizon. See [what the calendar means](docs/gmpa/benchmarks.md#what-the-calendar-means)
+  before running a larger case.
 - **Your own case** — Replace `sample_collab_4` with its folder name under
   `data/case_study/` and `2C` with its scenario folder name. Omit
   `--timesteps` on both commands to preserve the source schedule. Check
   the [required CSV files](experiments/gmpa/README.md#bring-another-case).
-- **Indonesia and Malaysia** — At the pinned revision, `sample_collab_2`
-  asks for an old Malaysia demand filename. Follow the [verified rename
-  procedure](experiments/gmpa/README.md#run-the-25-year-samples) in a
-  separate checkout before running either command.
+- **Indonesia and Malaysia** — At the pinned revision,
+  `sample_collab_2 2C` works with the supplied Malaysian electricity
+  profile. The filename workaround in the older example only applies
+  to the earlier GMPA revision used there.
 - **Indonesia with two budgets** — Run the following from `stevfns`.
   The second scenario reuses the model for a budget change. Add
   `--fresh` for separate builds or when technology inputs differ.
@@ -227,11 +239,20 @@ different technology inputs, load a new case. Type `exit()` and then run
 
 The runner translates supported continuous GMPA assets into linear programs.
 It accepts scalar and vector decisions with signed or fixed bounds.
-The screened backend can represent peak limits, absolute penalties and
-convex tiered costs exactly. New asset expressions may need a translation
-rule. Integer investment choices and general nonlinear rules are outside
-this solver's scope. Keep those decisions in the original model unless
-your team has validated a continuous formulation for the case.
+The screened backend can represent peak limits, nonnegative peak charges,
+absolute penalties and convex tiered costs exactly in the supported
+directions. A heater can include a disabled sum of squared flows if its
+coefficient is exactly zero. A nonzero coefficient needs a quadratic solver.
+Integer investment choices and general nonlinear rules are outside this
+solver's scope. Keep those decisions in the original model unless your
+team has validated a continuous formulation for the case.
+
+The importer reads expressions from the asset definitions. A new
+expression can need a translation rule even if its mathematics is linear.
+An unsupported expression stops translation. The full LP fallback applies
+only to models that translated successfully. Rebuild the network after
+changing technology inputs or costs. Compare any new formulation with
+the original on a small, representative horizon first.
 
 | `screening.method` | Meaning |
 | --- | --- |

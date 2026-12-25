@@ -1,7 +1,9 @@
 # STEVFNs
 
-**Running a GMPA case?** [Start with the GMPA walkthrough](GMPA.md)
-for setup, CSV exports and comparison with the original model.
+**Running a GMPA case?** [Follow the walkthrough](GMPA.md) for setup,
+CSV exports and a check against the original model. The
+[CPU benchmarks and charts](docs/gmpa/benchmarks.md) cover the four-country
+sample through 12,000 steps, more countries and additional technologies.
 
 Build and optimize **Space Time Energy Vector Flow Networks** in Python.
 Describe a process once, choose when it runs, and connect it to resources.
