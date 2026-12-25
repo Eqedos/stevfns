@@ -178,6 +178,7 @@ class _Trials:
         *,
         upper: Vector | None = None,
         pivot_limit: int | None = None,
+        tighter_primal: bool = False,
         presolve: bool = True,
         save_basis: bool = False,
     ) -> Vector | None:
@@ -193,6 +194,8 @@ class _Trials:
             "presolve": "on" if presolve else "off",
             "simplex_iteration_limit": limit,
         }
+        if tighter_primal:
+            options["primal_feasibility_tolerance"] *= 0.5
         for key, value in options.items():
             if h.setOptionValue(key, value) != ok:
                 return None
@@ -305,6 +308,8 @@ class _Trials:
         allowed: Mask,
         rows: Mask,
         budget: int,
+        *,
+        wider: bool,
     ) -> Vector | None:
         """Find a minimum-change correction for the selected rows.
 
@@ -334,6 +339,7 @@ class _Trials:
             form.equality[rows],
             upper=upper,
             pivot_limit=budget,
+            tighter_primal=wider,
             presolve=False,
         )
         if step is None:
@@ -361,37 +367,38 @@ class _Trials:
         def violated(slack: Vector) -> Mask:
             return (slack < -1e-9) | (form.equality & (slack > 1e-9))
 
-        allowed = form.free | (hint.variables > 1e-5)
         residual = form.b - form.a @ x
         rows = violated(residual)
+        needs_change = bool(rows.any())
         stop = max(0, self.remaining - 2000)
-        # Only a few rows may require a change. Each correction starts
-        # from the same point and includes every newly violated row.
-        # Cap the number of rounds and try all rows on the last one.
-        rounds = 12
-        for attempt in range(rounds + 1):
-            if self.remaining <= stop:
+        # Each trial starts at the same point. Reserve half the pivot
+        # budget for a wider correction on all rows. A slightly tighter
+        # tolerance there leaves room for rounding when adding the move
+        # back to a large flow. A zero move cannot benefit from a retry.
+        for wider in (False, True):
+            if wider and not needs_change:
                 break
-            if attempt == rounds or not rows.any():
+            if wider or not needs_change:
                 rows[:] = True
-            candidate = self._move(form, x, residual, allowed, rows, self.remaining - stop)
-            if candidate is None:
-                if rows.all():
+            allowed = form.free | (hint.variables > (1e-7 if wider else 1e-5))
+            reserve = 0 if wider else 1000
+            for _ in range(1 if wider else 12):
+                budget = self.remaining - stop - reserve
+                if budget <= 0:
                     break
-                rows[:] = True
-                continue
-            if not rows.all():
-                missing = violated(form.b - form.a @ candidate) & ~rows
-                if missing.any():
-                    rows |= missing
-                    continue
-            result = self._certify_prices(form, candidate, hint.prices)
-            if result is not None:
-                self.correction_rows = int(rows.sum())
-                return result
-            if rows.all():
+                candidate = self._move(form, x, residual, allowed, rows, budget, wider=wider)
+                if candidate is None:
+                    break
+                if not rows.all():
+                    missing = violated(form.b - form.a @ candidate) & ~rows
+                    if missing.any():
+                        rows |= missing
+                        continue
+                result = self._certify_prices(form, candidate, hint.prices)
+                if result is not None:
+                    self.correction_rows = int(rows.sum())
+                    return result
                 break
-            rows[:] = True
         return None
 
     def solve(self, form: _StandardForm, hint: Estimate) -> tuple[Solution, Certificate] | None:

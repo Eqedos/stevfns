@@ -10,7 +10,7 @@ import pytest
 import stevfns as st
 from stevfns.backends._interior import Estimate
 from stevfns.backends._linear import assemble
-from stevfns.backends.screened import _certificate
+from stevfns.backends.screened import _certificate, _Trials
 
 pytest.importorskip("highspy")
 
@@ -221,6 +221,34 @@ def test_correction_only_moves_variables_in_violated_rows():
     assert backend.last_run.correction_rows == 1
     assert backend.last_run.primal_columns == 1
     assert result.solution.values == pytest.approx([1, 1, 1])
+
+
+def test_retry_moves_a_previously_screened_flow_and_reserves_iterations():
+    net = st.Network()
+    x = st.State("flow")
+    net.add_process("supply", cost=x, outputs={"power": x})
+    net.add_process("boiler", cost=x, outputs={"heat": x})
+    net.add_process("load", inputs={"power": 4, "heat": 2})
+    # The second column is below the first cutoff. The local correction
+    # cannot restore both balances, but the wider one can.
+    hint = Estimate(
+        np.array([1.0, 1e-6]), np.zeros(2), 1, 2, np.ones(2), np.array([4 - 1e-5, 2 - 1e-5])
+    )
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with (
+        patch("stevfns.backends.screened.estimate", return_value=hint),
+        patch.object(_Trials, "_minimize", autospec=True, side_effect=_Trials._minimize) as run,
+    ):
+        result = net.optimize(backend=backend)
+    assert result.solution.values == pytest.approx((4, 2), abs=1e-10)
+    assert backend.last_run.corrected_estimate
+    assert backend.last_run.certificate.valid
+    assert backend.last_run.native_solves == 2
+    local, wider = run.call_args_list
+    assert local.kwargs["pivot_limit"] == 1000
+    assert not local.kwargs["tighter_primal"]
+    assert 1000 <= wider.kwargs["pivot_limit"] <= 2000
+    assert wider.kwargs["tighter_primal"]
 
 
 def test_closest_feasible_correction_can_be_suboptimal_on_the_real_objective():

@@ -184,9 +184,12 @@ For a close estimate, HiGHS can minimize the sum of absolute changes to
 the proposed decisions. The first correction uses violated rows and the
 selected decisions that can affect them. All other decisions retain their
 estimated values. If a change disturbs another balance or limit, the next
-trial includes that row and its eligible decisions. The solver can try
-all rows after 12 rounds or when a local correction fails. Corrections
-share a budget of 2,000 simplex iterations. A small change alone says
+trial includes that row and its eligible decisions. If a local correction
+fails or reaches 12 rounds, the solver can retry on all rows with a wider
+set of decisions. This last correction uses a tighter primal tolerance
+of 5e-10 to leave room for rounding. Corrections share a budget of 2,000
+simplex iterations, with at least half available for the retry.
+A small change alone says
 nothing about economic optimality.
 The adjusted decisions and estimated prices must pass the same checks
 on the original objective, constraints and bounds, including the 1e-9
