@@ -132,7 +132,8 @@ Inspect its `status` for the reason. An unsupported formulation raises
 
 See the [model guide](docs/model.md) for the equations and modelling
 conventions, the [backend guide](docs/backends.md) for the adapter contract,
-and [CONTRIBUTING.md](CONTRIBUTING.md) for development commands.
+the [release notes](docs/release-notes.md) for changes, and the
+[contributing guide](CONTRIBUTING.md) for development commands.
 
 ## Optional GPU experiments
 
