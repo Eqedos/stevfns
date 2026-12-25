@@ -364,9 +364,11 @@ def test_joint_prediction_requires_valid_prices_and_preserves_updates(valid):
         point,
         refined_pair=(np.array([4.0 + 1e-5]), predicted),
     )
-    backend = st.ScreenedHighsBackend(min_columns=0)
-    with patch("stevfns.backends.screened.estimate", return_value=hint):
+    backend = st.ScreenedHighsBackend(min_columns=0, factorization="pardiso")
+    with patch("stevfns.backends.screened.estimate", return_value=hint) as estimator:
         result = net.optimize(backend=backend)
+    estimator.assert_called_once()
+    assert not backend.last_run.rescale_attempted
     assert result.objective == pytest.approx(8)
     assert result.solution.duals == pytest.approx([2])
     assert backend.last_run.certificate.valid
@@ -376,7 +378,62 @@ def test_joint_prediction_requires_valid_prices_and_preserves_updates(valid):
     assert net.optimize(backend=backend).objective == pytest.approx(10)
     assert backend.last_run.method == "updated"
     assert not backend.last_run.refined_prices
+    assert not backend.last_run.rescale_attempted
     assert result.objective == pytest.approx(8)
+
+
+@pytest.mark.parametrize(
+    "proposal", ["point", "refined", "pair", "invalid", "missing", "error"]
+)
+def test_rescaled_estimate_restores_primal_units_and_keeps_the_original_lp(proposal):
+    from scipy import sparse
+
+    # The lower bound shifts demand from five to four. The upper bound
+    # becomes a cap of six. Both right-hand sides must scale together.
+    lp = LinearProgram(
+        np.array([1.0, 2.0]),
+        sparse.csr_matrix([[1.0, 1.0]]),
+        np.array([5.0]),
+        [0],
+        [],
+        np.array([[1.0, 7.0], [0.0, np.inf]]),
+        None,
+    )
+    prices = np.array([-1.0, 0.0])
+    point = np.array([4.0 - 1e-5, 1e-5])
+    # The initial point is feasible but spends money on the expensive
+    # generator. Even a zero correction must pass the cost check.
+    first = Estimate(np.ones(2), np.ones(2), 2, 3, prices, point, refined_pair=(point, prices))
+    optimum = np.array([64.0, 0.0])
+    retry = replace(first, point=16 * point, refined_pair=None)
+    if proposal == "point":
+        retry = replace(retry, point=optimum)
+    elif proposal == "refined":
+        retry = replace(retry, refined_point=optimum)
+    elif proposal == "pair":
+        retry = replace(retry, refined_pair=(optimum, prices))
+    elif proposal == "invalid":
+        retry = replace(retry, point=optimum, prices=16 * prices)
+    elif proposal == "missing":
+        retry = None
+    else:
+        retry = RuntimeError("factorization failed")
+    backend = st.ScreenedHighsBackend(min_columns=0, factorization="pardiso")
+    with patch("stevfns.backends.screened.estimate", side_effect=[first, retry]) as estimate:
+        result = backend._solve_once(lp)
+    original, scaled = estimate.call_args_list
+    assert original.args[1] == pytest.approx([4, 6])
+    assert scaled.args[1] == pytest.approx([64, 96])
+    assert scaled.args[2] == pytest.approx([1, 2])
+    assert lp.rhs == pytest.approx([5])
+    assert result.values == pytest.approx([5, 0])
+    assert result.duals == pytest.approx([-1])
+    stats = backend.last_run
+    assert stats.rescale_attempted
+    assert stats.certificate.valid
+    assert stats.corrected_estimate == (proposal in {"point", "refined", "pair"})
+    assert stats.refined_estimate == (proposal in {"refined", "pair"})
+    assert stats.refined_prices == (proposal == "pair")
 
 
 def test_large_problem_reserves_enough_iterations_to_finish_a_wider_correction():

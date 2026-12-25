@@ -58,6 +58,7 @@ class ScreeningStats:
     refined_estimate: bool = False
     refined_prices: bool = False
     trimmed_columns: int = 0
+    rescale_attempted: bool = False
 
 
 def _certificate(lp: LinearProgram, x: Vector, w: Vector) -> Certificate:
@@ -149,6 +150,29 @@ class _StandardForm:
         return np.maximum(distance, 0.0)
 
 
+def _rescaled_estimate(form: _StandardForm) -> Estimate | None:
+    """Retry a stalled PARDISO estimate in different primal units."""
+    # With Av <= b in standard form, solve for y = scale * v instead.
+    # The objective scales with y, so prices keep their original units.
+    # A small power of two shifts tiny decisions away from the absolute
+    # regularization floor without rounding the input coefficients.
+    scale = 16.0
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            hint = estimate(form.a, scale * form.b, form.c, form.free, form.equality, "pardiso")
+            if hint is None or hint.point is None:
+                return None
+            point, pair = hint.refined_point, hint.refined_pair
+            return replace(
+                hint,
+                point=hint.point / scale,
+                refined_point=None if point is None else point / scale,
+                refined_pair=None if pair is None else (pair[0] / scale, pair[1]),
+            )
+    except (FloatingPointError, RuntimeError):
+        return None
+
+
 def _ray_support(
     form: _StandardForm, x: Vector, distance: Vector
 ) -> tuple[Indices, Indices, csr_matrix]:
@@ -205,6 +229,7 @@ class _Trials:
         self.options = options
         self.lp = session.lp
         self.elapsed = 0.0
+        self.rescale_s: float | None = None
         self.trimmed = 0
         self.solves = 0
         self.columns = 0
@@ -564,7 +589,10 @@ class _Trials:
                 break
         return None
 
-    def solve(self, form: _StandardForm, hint: Estimate) -> tuple[Solution, Certificate] | None:
+    def _correct_estimate(
+        self, form: _StandardForm, hint: Estimate
+    ) -> tuple[Solution, Certificate] | None:
+        """Try refinements first, then the original point and prices."""
         if hint.refined_point is not None:
             # Do not discard the original estimate if moving the decisions
             # improved balance errors but disturbed a different condition.
@@ -582,7 +610,35 @@ class _Trials:
         corrected = self._correct(form, hint)
         if corrected is not None:
             self.corrected = True
+        return corrected
+
+    def solve(
+        self, form: _StandardForm, hint: Estimate, factorization: Factorization
+    ) -> tuple[Solution, Certificate] | None:
+        corrected = self._correct_estimate(form, hint)
+        if corrected is not None:
             return corrected
+        # A joint prediction only exists close to convergence. Try a new
+        # scaling once if none of the native corrections could certify it.
+        if (
+            factorization == "pardiso"
+            and hint.refined_pair is not None
+            and self.solves
+            and self.remaining > 0
+        ):
+            start = perf_counter()
+            retry = _rescaled_estimate(form)
+            self.rescale_s = perf_counter() - start
+            if retry is not None:
+                corrected = self._correct_estimate(form, retry)
+                if corrected is not None:
+                    return corrected
+        return self._restricted(form, hint)
+
+    def _restricted(
+        self, form: _StandardForm, hint: Estimate
+    ) -> tuple[Solution, Certificate] | None:
+        """Optimize the economic objective using the primary estimate."""
         a, b, c = form.a, form.b, form.c
         lower = np.where(form.free, -np.inf, 0.0)
         # Widen the restricted feasible region on retries. These guesses never
@@ -736,7 +792,7 @@ class ScreenedHighsBackend(HighsBackend):
                 hint = None
             timing = perf_counter() - start
             if hint is not None:
-                attempt = trials.solve(form, hint)
+                attempt = trials.solve(form, hint, self._factorization)
 
         certificate: Certificate | None
         if attempt is not None:
@@ -752,7 +808,7 @@ class ScreenedHighsBackend(HighsBackend):
             hint.system_size if hint else 0,
             trials.columns,
             trials.solves,
-            timing,
+            timing + (trials.rescale_s or 0.0),
             trials.elapsed,
             certificate,
             certified_estimate_prices=trials.deferred is not None,
@@ -761,5 +817,6 @@ class ScreenedHighsBackend(HighsBackend):
             refined_estimate=trials.refined,
             refined_prices=trials.refined_prices,
             trimmed_columns=trials.trimmed,
+            rescale_attempted=trials.rescale_s is not None,
         )
         return solution
