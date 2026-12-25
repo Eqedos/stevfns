@@ -12,6 +12,7 @@ from stevfns.backends._interior import (
     Estimate,
     _continue_estimate,
     _Direction,
+    _refine_pair,
     _refine_point,
     _Step,
     estimate,
@@ -251,7 +252,10 @@ def test_refine_a_small_gap_before_signed_residuals_grow(monkeypatch):
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_late_estimate_uses_absolute_cost_impact_and_keeps_zero_price_errors(monkeypatch, fail):
+@pytest.mark.parametrize("drift", [1e-8, 4e-8])
+def test_late_estimate_uses_absolute_cost_impact_and_keeps_zero_price_errors(
+    monkeypatch, fail, drift
+):
     # Free decisions with cancelling cost contributions can make both
     # signed gaps small. Another residual has no effect on the objective.
     calls = 0
@@ -271,9 +275,9 @@ def test_late_estimate_uses_absolute_cost_impact_and_keeps_zero_price_errors(mon
     def near(self, gap, count):
         nonlocal calls
         # At step 1 the hidden absolute cost is 2e-6. Improving this
-        # to zero is worth a larger residual of 2e-8 on the last row.
-        # At step 3 that residual rises again, now to 3e-8.
-        moves = [(100, 1e-8, 1e-9), (-100, 1e-8, 1e-9), (0, 1e-8, 5e-10)]
+        # to zero is worth a larger residual on the last row.
+        # At step 3 that residual rises again.
+        moves = [(100, drift, 1e-9), (-100, drift, 1e-9), (0, drift, 5e-10)]
         if calls == len(moves):
             raise RuntimeError("Stop after checking three candidates")
         dx, dx_last, target = moves[calls]
@@ -294,11 +298,14 @@ def test_late_estimate_uses_absolute_cost_impact_and_keeps_zero_price_errors(mon
     )
     monkeypatch.setattr(_Step, "correct", near)
     extra = np.array([0.6, 0.0, 0.0, 0.0])
-    with patch(
-        "stevfns.backends._interior._refine_point",
-        side_effect=RuntimeError if fail else None,
-        return_value=extra,
-    ) as refine:
+    with (
+        patch(
+            "stevfns.backends._interior._refine_point",
+            side_effect=RuntimeError if fail else None,
+            return_value=extra,
+        ) as refine,
+        patch("stevfns.backends._interior._refine_pair", side_effect=RuntimeError) as predict,
+    ):
         hint = estimate(
             csr_matrix(np.diag([0.0, 0.0, 0.0, 1.0])),
             np.zeros(4),
@@ -308,10 +315,12 @@ def test_late_estimate_uses_absolute_cost_impact_and_keeps_zero_price_errors(mon
             "pardiso",
         )
     refine.assert_called_once()
+    assert predict.call_count == int(drift == 4e-8)
     assert hint is not None
     assert hint.iterations == 2
     assert hint.refined_point is (None if fail else extra)
-    np.testing.assert_allclose(hint.point, [0.6, 0, 0, 2e-8], atol=1e-14)
+    assert hint.refined_pair is None
+    np.testing.assert_allclose(hint.point, [0.6, 0, 0, 2 * drift], atol=1e-14)
 
 
 @pytest.mark.parametrize("factorization", FACTORIZATIONS)
@@ -332,6 +341,29 @@ def test_feasibility_step_restores_original_units_and_keeps_estimate(factorizati
     assert 0 <= candidate[1] <= 1.25
     np.testing.assert_array_equal(hint.point, [-1.5 + 1e-5, 1.0])
     np.testing.assert_array_equal(hint.prices, [-2.0, 0.5])
+
+
+@pytest.mark.parametrize("factorization", FACTORIZATIONS)
+def test_joint_prediction_reduces_the_gap_in_original_units(factorization):
+    a = csr_matrix([[2.0, 0.0], [0.0, -4.0]])
+    b, c = np.array([-2.0, -8.0]), np.array([2.0, 4.0])
+    free, equality = np.array([True, False]), np.array([True, False])
+    rs, cs = np.array([0.5, 2.0]), np.array([4.0, 0.25])
+    system = NewtonSystem(
+        csr_matrix(a.toarray() * rs[:, None] * cs), free, equality, factorization
+    )
+    x, w = np.array([-1.0 + 1e-6, 2.0 + 2e-6]), np.array([-1.0 + 1e-6, 1.0 - 1e-6])
+    hint = Estimate(np.array([-1.0, 8e6]), np.array([0.0, 3.2e-5]), 1, 2, w, x)
+    pair = _refine_pair(hint, system, a, b, c, free, equality, rs, cs)
+    assert pair is not None
+    point, prices = pair
+    np.testing.assert_allclose(point, [-1.0, 2.0], rtol=0, atol=2e-8)
+    np.testing.assert_allclose(prices, [-1.0, 1.0], rtol=0, atol=1e-8)
+    assert abs(c @ point + b @ prices) < 0.02 * abs(c @ x + b @ w)
+    np.testing.assert_array_equal(x, [-1.0 + 1e-6, 2.0 + 2e-6])
+    np.testing.assert_array_equal(w, [-1.0 + 1e-6, 1.0 - 1e-6])
+    missing = Estimate(np.ones(2), np.ones(2), 0, 2)
+    assert _refine_pair(missing, system, a, b, c, free, equality, rs, cs) is None
 
 
 def test_feasibility_step_rejects_worse_price_impact_and_skips_feasible_points():

@@ -24,6 +24,7 @@ class Estimate:
     prices: Vector | None = None
     point: Vector | None = None
     refined_point: Vector | None = None
+    refined_pair: tuple[Vector, Vector] | None = None
 
 
 def _equilibrate(
@@ -197,6 +198,54 @@ def _refine_point(
     return None
 
 
+def _refine_pair(
+    hint: Estimate,
+    system: NewtonSystem,
+    matrix: csr_matrix,
+    rhs: Vector,
+    cost: Vector,
+    free: Mask,
+    equality: Mask,
+    row_scale: Vector,
+    column_scale: Vector,
+) -> tuple[Vector, Vector] | None:
+    """Reduce the barrier products, then repair feasibility with the same factors."""
+    if hint.point is None or hint.prices is None:
+        return None
+    x = hint.point / column_scale
+    w = hint.prices / row_scale
+    d = np.divide(1.0, hint.variables, out=np.zeros_like(x), where=~free)
+    z, s = d * x, hint.slacks * w
+    # Recompute stationarity and balance in the units of the LP before
+    # scaling the residuals. The predictor also moves the prices, so
+    # use a smaller penalty than for the feasibility-only step.
+    rd = (cost + matrix.T @ hint.prices) * column_scale - z
+    rp = (rhs - matrix @ hint.point) * row_scale - s
+    system.factor(
+        d + 1e-7 / np.maximum(1.0, abs(x) / 10),
+        hint.slacks + 1e-7 / np.maximum(1.0, abs(w) / 10),
+        0.0,
+        refine=True,
+    )
+    step = _Step(
+        system, free, equality, np.where(free, 1.0, x), np.where(equality, 1.0, w), z, s, rd, rp
+    )
+    direction = step.direction(np.zeros_like(z), np.zeros_like(s))
+    alpha = 0.995 * direction.primal
+    y = (x + alpha * direction.dx) * column_scale
+    prices = (w + (0.995 * direction.dual) * direction.dw) * row_scale
+    # Regularization can leave a material residual on one dense row
+    # even when most decisions are already very close to optimal.
+    slack = s + alpha * direction.ds
+    dx, dw = system.solve(np.zeros_like(x), (rhs - matrix @ y) * row_scale - slack)
+    beta = min(
+        _step(np.where(free, 1.0, y / column_scale), np.where(free, 0.0, dx)),
+        _step(slack + equality, -hint.slacks * dw),
+    )
+    point = (y / column_scale + (0.999 * beta) * dx) * column_scale
+    return point, prices
+
+
 def estimate(
     matrix: csr_matrix,
     rhs: Vector,
@@ -309,4 +358,16 @@ def estimate(
             point = None
         if point is not None:
             best = replace(best, refined_point=point)
+        # The gap and the absolute residual impact can each contribute
+        # half the 1e-7 certificate budget. Farther than 1e-4, move on
+        # to the economic subproblems instead of predicting again.
+        if 5e-8 < score <= 1e-4:
+            try:
+                pair = _refine_pair(
+                    best, system, matrix, rhs, cost, free, equality, row_scale, column_scale
+                )
+            except (RuntimeError, FloatingPointError):
+                pair = None
+            if pair is not None:
+                best = replace(best, refined_pair=pair)
     return best

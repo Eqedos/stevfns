@@ -190,10 +190,16 @@ If the PARDISO estimate stalls short of its target, the estimator can
 take one extra Newton step to improve feasibility. It recomputes the
 balance errors in original units and keeps the estimated prices fixed.
 The candidate must reduce the worst violation without increasing the
-sum of absolute row residuals weighted by price. If the candidate fails
-certification after correction, the original estimate is still available.
-`backend.last_run.refined_estimate` is true only when a correction from
-this extra step passes certification.
+sum of absolute row residuals weighted by price.
+
+Sometimes improving feasibility alone leaves too much cost in small
+nonzero decisions. Near the certificate threshold the estimator can also
+predict decisions and prices together, then correct the balance residual
+using the same factors. HiGHS tries the feasibility proposal first. Each
+attempt must pass the full original LP checks with its own prices.
+The original estimate remains available if both proposals fail.
+`backend.last_run.refined_estimate` is true when a correction from either
+proposal passes. `refined_prices` identifies the joint proposal.
 
 For a close estimate, HiGHS can minimize the sum of absolute changes to
 the proposed decisions. The first correction uses violated rows and the

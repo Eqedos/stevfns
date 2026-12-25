@@ -344,6 +344,41 @@ def test_retry_moves_a_previously_screened_flow_and_reserves_iterations():
     assert wider.kwargs["tighter_primal"]
 
 
+@pytest.mark.parametrize("valid", [False, True])
+def test_joint_prediction_requires_valid_prices_and_preserves_updates(valid):
+    net = st.Network()
+    x = st.State("supply")
+    demand = [4.0]
+    net.add_process("source", cost=2 * x, outputs={"power": x})
+    net.add_process("load", inputs={"power": st.Parameter(lambda t, s: demand[0])})
+    # Only one of the two estimates has valid marginal costs.
+    point = np.array([4.0 - 1e-5])
+    original = np.array([3.0 if valid else 2.0])
+    predicted = np.array([2.0 if valid else 3.0])
+    hint = Estimate(
+        np.ones(1),
+        np.zeros(1),
+        1,
+        1,
+        original,
+        point,
+        refined_pair=(np.array([4.0 + 1e-5]), predicted),
+    )
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        result = net.optimize(backend=backend)
+    assert result.objective == pytest.approx(8)
+    assert result.solution.duals == pytest.approx([2])
+    assert backend.last_run.certificate.valid
+    assert backend.last_run.refined_prices is valid
+    assert backend.last_run.refined_estimate is valid
+    demand[0] = 5
+    assert net.optimize(backend=backend).objective == pytest.approx(10)
+    assert backend.last_run.method == "updated"
+    assert not backend.last_run.refined_prices
+    assert result.objective == pytest.approx(8)
+
+
 def test_large_problem_reserves_enough_iterations_to_finish_a_wider_correction():
     from scipy import sparse
 

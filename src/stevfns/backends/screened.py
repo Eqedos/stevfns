@@ -56,6 +56,7 @@ class ScreeningStats:
     corrected_estimate: bool = False
     correction_rows: int = 0
     refined_estimate: bool = False
+    refined_prices: bool = False
 
 
 def _certificate(lp: LinearProgram, x: Vector, w: Vector) -> Certificate:
@@ -169,6 +170,7 @@ class _Trials:
         self.corrected = False
         self.correction_rows = 0
         self.refined = False
+        self.refined_prices = False
 
     def full(self, session: _LinearSession) -> tuple[Solution, Certificate | None]:
         """Confirm a borderline infeasibility on the unmodified LP from a cold basis."""
@@ -450,6 +452,12 @@ class _Trials:
             if refined is not None:
                 self.corrected = self.refined = True
                 return refined
+        if hint.refined_pair is not None:
+            point, prices = hint.refined_pair
+            predicted = self._correct(form, replace(hint, point=point, prices=prices))
+            if predicted is not None:
+                self.corrected = self.refined = self.refined_prices = True
+                return predicted
         corrected = self._correct(form, hint)
         if corrected is not None:
             self.corrected = True
@@ -630,5 +638,6 @@ class ScreenedHighsBackend(HighsBackend):
             corrected_estimate=trials.corrected,
             correction_rows=trials.correction_rows,
             refined_estimate=trials.refined,
+            refined_prices=trials.refined_prices,
         )
         return solution

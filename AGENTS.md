@@ -65,7 +65,8 @@
   After each partial correction, check all rows for new violations and
   include all eligible decisions touching the expanded row set.
   Preserve the original estimate and prices when refining feasibility.
-  Retry the original point if the refined proposal fails certification.
+  Check a joint prediction with its own prices. Retry the original point
+  and prices if the refined proposals fail certification.
   When confirming a borderline HiGHS infeasibility, discard the old basis,
   keep the original tolerances and independently certify the full retry.
   Run `uv run --locked --extra screened pytest` to exercise nested dissection.
