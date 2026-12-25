@@ -129,6 +129,18 @@ def _start(values: Vector, unrestricted: Mask) -> Vector:
     return np.where(unrestricted, values, np.maximum(0.5, abs(values)) + 0.1)
 
 
+def _continue_estimate(history: list[float]) -> bool:
+    """Past 160 iterations, allow extra work only for a converging estimate."""
+    count = len(history)
+    if count >= 320:
+        return False
+    if count < 160 or count % 32:
+        return True
+    # Large LPs can be close to a useful estimate at the original cutoff.
+    # Compare block minima so one noisy step cannot force a full LP solve.
+    return min(history[-32:]) <= 0.5 * min(history[-64:-32])
+
+
 def estimate(
     matrix: csr_matrix,
     rhs: Vector,
@@ -158,7 +170,9 @@ def estimate(
     best = None
     score = np.inf
     goal = 1e-8 if factorization == "pardiso" else 1e-5
-    for iteration in range(160):
+    history: list[float] = []
+    while True:
+        iteration = len(history)
         rd, rp = c + at @ w - z, b - a @ x - s
         gap = float(x @ z + w @ s)
         error = max(float(abs(rd).max()), float(abs(rp).max()))
@@ -177,6 +191,9 @@ def estimate(
             if merit <= goal:
                 break
         if best is not None and (iteration - best.iterations > 6 or merit > score * 100):
+            break
+        history.append(merit)
+        if not _continue_estimate(history):
             break
 
         positive = np.where(free, 1.0, x)

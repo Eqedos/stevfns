@@ -121,6 +121,14 @@ unscaled LP. On failure it solves the unrestricted LP with HiGHS.
 Piecewise rules also get a check against the original objective and
 constraints. The native primal and dual feasibility tolerances are 1e-9.
 
+Some large models need more than 160 interior iterations to identify a
+useful restriction. At that point the estimator can continue in blocks of
+32 iterations, up to 320 in total, while the best error in each block
+falls by at least half. This changes only the work spent finding a candidate.
+The acceptance checks stay the same. The full decision vector is restored.
+When several plans have the same optimal cost, their individual dispatch,
+investment decisions and shadow prices can differ.
+
 Reuse the backend for cost and right-hand side changes. Inspect
 `backend.last_run.method` after a nonconstant solve to see whether screening
 succeeded (`screened`), the full LP ran directly (`direct`), a screen

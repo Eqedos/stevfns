@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from scipy.sparse import csr_matrix
 
-from stevfns.backends._interior import estimate
+from stevfns.backends._interior import _continue_estimate, _Direction, _Step, estimate
 from stevfns.backends._newton import NewtonSystem
 
 FACTORIZATIONS = [
@@ -101,6 +101,38 @@ def test_interior_estimate_separates_active_and_unused_capacity():
     assert hint is not None
     assert hint.variables[0] > hint.variables[1]
     assert hint.slacks[0] < hint.slacks[1]
+
+
+def test_extension_uses_block_minima_and_respects_the_hard_limit():
+    # A single poor iteration does not erase recent progress. If the next
+    # block fails to improve, stop even if the most recent step looks good.
+    history = [4.0] * 128 + [1.0] * 31 + [10.0]
+    assert _continue_estimate(history)
+    assert not _continue_estimate(history + [0.9] * 32)
+    assert not _continue_estimate([2.0] * 288 + [0.1] * 32)
+
+
+@pytest.mark.parametrize("decay", [0.0, 0.035])
+def test_only_a_progressing_estimate_gets_extra_steps(monkeypatch, decay):
+    # On this zero LP the residual is controlled by z and s. Shrink both
+    # slowly enough that the first usable estimate is beyond 160 iterations.
+    calls = 0
+
+    def slow_step(self, gap, count):
+        nonlocal calls
+        calls += 1
+        zero = np.zeros(1)
+        return _Direction(zero, zero, -decay * self.z, -decay * self.s, 1.0, 1.0)
+
+    monkeypatch.setattr(_Step, "correct", slow_step)
+    mask = np.zeros(1, bool)
+    hint = estimate(csr_matrix((1, 1)), np.zeros(1), np.zeros(1), mask, mask)
+    if decay:
+        assert hint is not None
+        assert 160 <= hint.iterations < 320
+    else:
+        assert hint is None
+        assert calls < 160
 
 
 def test_pardiso_import_is_optional_and_local_to_its_factorization():
