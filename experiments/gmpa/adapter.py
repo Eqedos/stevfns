@@ -149,6 +149,34 @@ class Expressions:
             case _:
                 raise st.UnsupportedModelError(f"Unsupported GMPA expression {type(expr)}")
 
+    def _peak(self, peak):
+        if peak.axis is not None or peak.ndim or peak.args[0].ndim != 1:
+            raise st.UnsupportedModelError("Expected a scalar peak over a vector")
+        bound = st.State(f"peak[{self.peaks}]", lower=-math.inf)
+        self.peaks += 1
+        self.limits.extend(value - bound for value in self.convert(peak.args[0]))
+        return bound
+
+    def cost(self, expr):
+        """Lift a whole-vector peak only as an additive nonnegative charge."""
+        if isinstance(expr, cp.max):
+            return self._peak(expr)
+        if type(expr).__name__ == "AddExpression":
+            return _sum(self.cost(term) for term in expr.args)
+        if type(expr).__name__ == "multiply" and not expr.ndim:
+            left, right = expr.args
+            for peak, rate in ((left, right), (right, left)):
+                if (
+                    isinstance(peak, cp.max)
+                    and isinstance(rate, cp.Constant | cp.Parameter)
+                    and not rate.ndim
+                ):
+                    weight = self.convert(rate)
+                    if weight < 0:
+                        raise st.UnsupportedModelError("Expected a nonnegative peak charge")
+                    return weight * self._peak(peak)
+        return self.convert(expr)
+
     def flow(self, expr, *, surplus):
         # All peak constraints in these assets are supplies of the form
         # capacity - max(dispatch) to a curtailing node. A local epigraph
@@ -160,12 +188,7 @@ class Expressions:
             and type(expr.args[1]).__name__ == "NegExpression"
             and isinstance(expr.args[1].args[0], cp.max)
         ):
-            peak = expr.args[1].args[0]
-            if peak.axis is not None or peak.ndim or peak.args[0].ndim != 1:
-                raise st.UnsupportedModelError("Expected a scalar peak over a vector")
-            bound = st.State(f"peak[{self.peaks}]", lower=-math.inf)
-            self.peaks += 1
-            self.limits.extend(value - bound for value in self.convert(peak.args[0]))
+            bound = self._peak(expr.args[1].args[0])
             return self.convert(expr.args[0]) - bound
         return self.convert(expr)
 
@@ -210,7 +233,7 @@ class Case:
         decisions = {}
         for asset in self.assets:
             rules = Expressions(asset.name, decisions)
-            cost = rules.convert(asset.cost)
+            cost = rules.cost(asset.cost)
             endpoints = defaultdict(list)
             for e in asset.endpoints:
                 surplus = e.output and self.balances[e.resource, e.time]

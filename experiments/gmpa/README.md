@@ -147,8 +147,11 @@ arrows connect to the original resource times. The adapter preserves
 location, conversion losses, stock continuity, equality balances and
 curtailment overrides. It combines parallel ports at the same endpoint.
 For a curtailing resource supplied with capacity minus peak dispatch,
-a local peak state bounds each dispatch from above. This handles the
-samples' vector reduction `cp.max(dispatch)`. For elementwise
+a local peak state bounds each dispatch from above. The same construction
+supports an additive charge on a vector's peak in the objective, such as
+`rate * cp.max(dispatch) + price * cp.sum(dispatch)`. Here `rate` must be a
+nonnegative scalar constant or parameter. A negative rate would reward
+overstating the peak, so the importer rejects it. For elementwise
 `cp.maximum` and `cp.abs`, use `--backend screened`. The backend can
 lift these into LP constraints in convex costs and compatible inequalities.
 Exact balance rows still require affine expressions. For example, a

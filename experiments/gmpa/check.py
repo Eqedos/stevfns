@@ -151,6 +151,53 @@ def check_piecewise_costs() -> None:
             network.optimize(backend=st.ScreenedHighsBackend())
 
 
+def check_peak_charges() -> None:
+    # The peak of a signed flow can be negative. Preserve its actual value
+    # and support both parameter times peak and peak times constant.
+    power = cp.Variable(3, name="power")
+    charge = cp.Parameter(nonneg=True, value=3.0)
+    cost = charge * cp.max(power) + cp.max(-power) * 2 + 0.5 * cp.sum(power)
+    demand = np.array([-3.0, -1.0, -5.0])
+    reference = cp.Problem(cp.Minimize(cost), [power == demand])
+    expected = reference.solve(solver=cp.SCIPY)
+    assert reference.status == cp.OPTIMAL
+    flows = [Endpoint("EL", t, True, power[t]) for t in range(3)]
+    loads = [Endpoint("EL", t, False, q) for t, q in enumerate(demand)]
+    case = Case(
+        [Asset("converter", cost, flows), Asset("load", 0, loads)],
+        {("EL", t): False for t in range(3)},
+        lambda name: None,
+    )
+    network, decisions = case.network()
+    assert len(decisions) == 1
+    backends = [st.SciPyBackend(), st.CVXPYBackend()]
+    if find_spec("highspy"):
+        backends.extend([TimedHighs(), st.ScreenedHighsBackend(min_columns=0)])
+    for backend in backends:
+        result = network.optimize(backend=backend)
+        assert math.isclose(result.objective, expected, rel_tol=0, abs_tol=1e-6)
+        assert len(result.model.variables) == 5
+        assert max(case.audit(result, decisions)) < 1e-6
+        np.testing.assert_allclose(power.value, demand, atol=1e-6)
+
+    for expr in (
+        -cp.max(power),
+        -2 * cp.max(power),
+        cp.max(power) * cp.Parameter(value=-1.0),
+        cp.max(power) * power[0],
+        cp.max(cp.Variable((2, 3)), axis=0),
+        cp.max(power, keepdims=True),
+        cp.max(cp.Variable((2, 3))),
+    ):
+        with np.testing.assert_raises(st.UnsupportedModelError):
+            Expressions("unsupported", {}).cost(expr)
+    with np.testing.assert_raises(ValueError):
+        Expressions("missing", {}).cost(cp.Parameter() * cp.max(power))
+    single = Expressions("bare", {})
+    single.cost(cp.max(power))
+    assert len(single.limits) == 3
+
+
 def check_partially_used_decisions() -> None:
     # The middle component never enters a rule, yet has a nonzero lower bound.
     x = cp.Variable(3, bounds=[np.array([0, 2, -1]), np.array([3, 4, -1])], name="orders")
@@ -394,6 +441,7 @@ def run() -> None:
     check_distributions()
     check_decision_domains()
     check_piecewise_costs()
+    check_peak_charges()
     check_partially_used_decisions()
     check_collection()
     check_series()
