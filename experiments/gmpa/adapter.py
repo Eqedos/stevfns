@@ -27,7 +27,8 @@ from stevfns.expressions import _number
 
 def _sum(terms):
     """Bound expression depth even when a cost spans hundreds of hours."""
-    terms = list(terms)
+    if not isinstance(terms, list):
+        terms = list(terms)
     if not terms:
         return 0.0
     while len(terms) > 1:
@@ -93,14 +94,23 @@ class Expressions:
         return np.array(states, dtype=object) if var.ndim else states[0]
 
     def convert(self, expr):
+        key = id(expr)
+        if key in self.cache:
+            return self.cache[key]
         if not isinstance(expr, cp.Expression):
             return float(expr)
-        key = id(expr)
-        if key not in self.cache:
-            self.cache[key] = self._convert(expr)
-        return self.cache[key]
+        # Most hourly flows just read one element of a cached vector.
+        # Keep the source vector instead of a cache entry per subscript.
+        if type(expr).__name__ == "index" and len(expr.key) == 1:
+            part = self.convert(expr.args[0])[expr.key]
+            return part if expr.ndim else part.item()
+        value = self._convert(expr)
+        self.cache[key] = value
+        return value
 
     def _convert(self, expr):
+        if type(expr).__name__ == "multiply":
+            return self.convert(expr.args[0]) * self.convert(expr.args[1])
         if isinstance(expr, cp.Variable):
             return self.variable(expr)
         if isinstance(expr, cp.Parameter | cp.Constant):
@@ -111,9 +121,6 @@ class Expressions:
         args = [self.convert(a) for a in expr.args]
         x = args[0]
         match type(expr).__name__:
-            case "index" if len(expr.key) == 1:
-                part = x[expr.key]
-                return part if expr.ndim else part.item()
             case "Promote":
                 return np.broadcast_to(x, expr.shape)
             case "reshape" if expr.args[0].ndim <= 1 and expr.ndim <= 1:
@@ -134,8 +141,6 @@ class Expressions:
                 for other in args[1:]:
                     x = maximum(x, other)
                 return x
-            case "multiply":
-                return x * args[1]
             case "DivExpression" if expr.args[1].is_constant():
                 if np.any(np.asarray(args[1]) == 0):
                     raise ValueError("GMPA division by zero")

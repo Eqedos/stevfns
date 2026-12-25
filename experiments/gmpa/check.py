@@ -127,6 +127,14 @@ def check_streamed_cases() -> None:
     compare_assembly(shifted)
     amount.value = 6.0
     compare_assembly(shifted)
+    # Repeated indices must still refer to the same variable, with the
+    # complete domain of the vector even when some entries are unused.
+    factors = cp.Parameter(4, value=np.array([1.0, 2.0, 3.0, 4.0]))
+    hours = bids[2]
+    shifted.assets[0].cost = hours * factors[2] + factors[0] * hours + cp.sum(bids[1:3])
+    compare_assembly(shifted)
+    factors.value = np.array([6.0, 5.0, 4.0, 3.0])
+    compare_assembly(shifted)
     shifted.assets[0].cost = bids[0] * extra
     with np.testing.assert_raises(st.UnsupportedModelError):
         assemble_case(shifted)
