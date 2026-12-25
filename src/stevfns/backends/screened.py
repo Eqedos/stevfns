@@ -9,13 +9,13 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from stevfns.model import Model, Variable
-from stevfns.solution import Solution, UnsupportedModelError
+from stevfns.solution import OptimizationError, Solution, UnsupportedModelError
 
 from ._interior import Estimate, estimate
 from ._linear import LinearProgram
 from ._newton import Factorization, Indices, Mask, Vector
 from ._piecewise import linearize, project
-from .highs import HighsBackend, _Session
+from .highs import HighsBackend, _LinearSession, _Session
 
 if TYPE_CHECKING:
     from scipy.sparse import csr_matrix
@@ -53,6 +53,11 @@ class ScreeningStats:
     auxiliary_columns: int = 0
     auxiliary_rows: int = 0
     certified_estimate_prices: bool = False
+    corrected_estimate: bool = False
+    correction_rows: int = 0
+    refined_estimate: bool = False
+    refined_prices: bool = False
+    trimmed_columns: int = 0
 
 
 def _certificate(lp: LinearProgram, x: Vector, w: Vector) -> Certificate:
@@ -134,6 +139,48 @@ class _StandardForm:
         x[self.columns] += self.sign * values
         return x
 
+    def removable(self, x: Vector) -> Vector:
+        """Distance toward zero or the nearest bound, in standard coordinates."""
+        distance = abs(x)
+        if self.offset is not None:
+            # An offset can put the origin between the current value and
+            # the bound. Never move a decision through or away from zero.
+            distance += np.minimum(0.0, self.offset[self.columns] * self.sign)
+        return np.maximum(distance, 0.0)
+
+
+def _ray_support(
+    form: _StandardForm, x: Vector, distance: Vector
+) -> tuple[Indices, Indices, csr_matrix]:
+    """Discard columns that cannot grow indefinitely at zero objective cost.
+
+    For a proposed increase of absolute magnitudes, a row with only
+    positive terms would eventually exceed its upper limit. Equality
+    rows with only negative terms cannot change either. Removing the
+    affected columns can expose more such rows. This only reduces the
+    work of the secondary LP, which enforces the actual ray conditions.
+    """
+    cols = np.flatnonzero((form.c == 0) & (distance > 1e-7))
+    matrix = form.a[:, cols]
+    matrix.data *= np.sign(x[cols])[matrix.indices]
+    rows = np.flatnonzero(np.diff(matrix.indptr))
+    matrix = matrix[rows]
+    for _ in range(12):
+        if not len(rows):
+            break
+        positive = np.add.reduceat(matrix.data > 0, matrix.indptr[:-1])
+        blocked = (positive == np.diff(matrix.indptr)) | (form.equality[rows] & (positive == 0))
+        if not blocked.any():
+            break
+        keep = np.ones(len(cols), dtype=bool)
+        keep[matrix[blocked].indices] = False
+        cols = cols[keep]
+        matrix = matrix[:, keep]
+        active = np.diff(matrix.indptr) > 0
+        rows = rows[active]
+        matrix = matrix[active]
+    return cols, rows, matrix
+
 
 def _largest_component(a: csr_matrix) -> int:
     """Count columns in the largest connected part of the row-column graph."""
@@ -150,34 +197,91 @@ def _largest_component(a: csr_matrix) -> int:
 
 
 class _Trials:
-    """Disposable restrictions. An unsuccessful trial says nothing about the full LP."""
+    """Track screening and native solves. Failed restrictions never rule out a full LP."""
 
-    def __init__(self, session: _Session, options: dict[str, Any]) -> None:
+    def __init__(self, session: _LinearSession, options: dict[str, Any]) -> None:
         self.original = session.h
         self.hs = session._hs
         self.options = options
         self.lp = session.lp
         self.elapsed = 0.0
+        self.trimmed = 0
         self.solves = 0
         self.columns = 0
         self.remaining = max(2000, len(self.lp.cost))
         self.basis: Any = None
         self.deferred: tuple[LinearProgram, Vector] | None = None
+        self.corrected = False
+        self.correction_rows = 0
+        self.refined = False
+        self.refined_prices = False
+
+    def full(self, session: _LinearSession) -> tuple[Solution, Certificate | None]:
+        """Confirm a borderline infeasibility on the unmodified LP from a cold basis."""
+        h = session.h
+        start = h.getRunTime()
+        self.solves += 1
+        try:
+            return session.solve(), None
+        except OptimizationError as exc:
+            if (
+                exc.status != "infeasible"
+                or not 0 < h.getInfo().max_primal_infeasibility <= 1e-7
+            ):
+                raise
+        finally:
+            self.elapsed += h.getRunTime() - start
+
+        # Postsolve can leave a nearly feasible basis that simplex cannot
+        # repair at 1e-9. Discard it before retrying at the same tolerances.
+        status, presolve = h.getOptionValue("presolve")
+        session._check(status)
+        session._check(h.clearSolver())
+        session._check(h.setOptionValue("presolve", "off"))
+        start = h.getRunTime()
+        self.solves += 1
+        result = session.solve()
+        self.elapsed += h.getRunTime() - start
+        session._check(h.setOptionValue("presolve", presolve))
+        assert result.duals is not None
+        check = _certificate(session.lp, np.asarray(result.values), np.asarray(result.duals))
+        if not check.valid:
+            raise OptimizationError("invalid_solution", "Uncertified solution after retry")
+        return result, check
 
     def _minimize(
-        self, a: csr_matrix, c: Vector, lower: Vector, b: Vector, equality: Mask
+        self,
+        a: csr_matrix,
+        c: Vector,
+        lower: Vector,
+        b: Vector,
+        equality: Mask,
+        *,
+        upper: Vector | None = None,
+        pivot_limit: int | None = None,
+        tighter_primal: bool = False,
+        presolve: bool = True,
+        save_basis: bool = False,
     ) -> Vector | None:
-        """Solve min cᵀx, Ax ≤ b with the indicated equalities and lower bounds."""
+        """Solve min cᵀx, Ax ≤ b with the indicated equalities and bounds."""
         if self.remaining <= 0 or not len(c):
             return None
         hs = self.hs
         h = hs.Highs()
         ok = hs.HighsStatus.kOk
-        options = {**self.options, "presolve": "on", "simplex_iteration_limit": self.remaining}
+        limit = self.remaining if pivot_limit is None else min(self.remaining, pivot_limit)
+        options = {
+            **self.options,
+            "presolve": "on" if presolve else "off",
+            "simplex_iteration_limit": limit,
+        }
+        if tighter_primal:
+            options["primal_feasibility_tolerance"] *= 0.5
         for key, value in options.items():
             if h.setOptionValue(key, value) != ok:
                 return None
-        upper = np.full(len(c), np.inf)
+        if upper is None:
+            upper = np.full(len(c), np.inf)
         if h.addCols(len(c), c, lower, upper, 0, [], [], []) != ok:
             return None
         lo = np.where(equality, b, -np.inf)
@@ -193,7 +297,8 @@ class _Trials:
         ):
             return None
         result = h.getSolution()
-        self.basis = h.getBasis()
+        if save_basis:
+            self.basis = h.getBasis()
         return np.asarray(result.col_value) if result.value_valid else None
 
     def _seed_update(self, form: _StandardForm, active: Mask) -> None:
@@ -249,6 +354,7 @@ class _Trials:
                 np.where(form.equality[active], -np.inf, 0.0),
                 c,
                 tight,
+                save_basis=True,
             )
             if prices is None:
                 continue
@@ -261,7 +367,222 @@ class _Trials:
                 return w, check
         return None
 
+    def _trim(self, form: _StandardForm, x: Vector) -> Vector | None:
+        """Remove excess activity along unbounded, zero-cost directions.
+
+        On such a ray an interior point can have arbitrarily large unused
+        capacity. For nonnegative reductions d and the signed columns B,
+        Bd <= 0 allows growth in the opposite direction without limit.
+        The other inequality, -Bd <= slack, preserves feasibility when
+        subtracting d. Enforce Bd = 0 on every equality.
+        """
+        from scipy import sparse
+
+        distance = form.removable(x)
+        if not np.any((form.c == 0) & (distance > 1e-7)):
+            return None
+        cols, rows, matrix = _ray_support(form, x, distance)
+        if not len(cols):
+            return None
+        amount = distance[cols]
+        if len(rows):
+            equality = form.equality[rows]
+            limits = rows[~equality]
+            slack = form.b[limits] - form.a[limits] @ x
+            # A small existing residual may already be within tolerance.
+            # Do not let it grow. Recheck the original LP after the move.
+            movement = self._minimize(
+                sparse.vstack((matrix, -matrix[~equality]), format="csr"),
+                -np.ones(len(cols)),
+                np.zeros(len(cols)),
+                np.concatenate((np.zeros(len(rows)), np.maximum(0.0, slack))),
+                np.concatenate((equality, np.zeros(len(limits), dtype=bool))),
+                upper=amount,
+                pivot_limit=1000,
+            )
+            if (
+                movement is None
+                or not np.isfinite(movement).all()
+                or np.any(movement < 0)
+                or np.any(movement - amount > 1e-9)
+            ):
+                return None
+            # A basic value can overshoot its bound by a few ulps. A
+            # single shorter step keeps the direction and its equalities.
+            # Clamping components independently could break a stock balance.
+            over = movement > amount
+            if over.any():
+                step = np.min(amount[over] / movement[over])
+                movement = movement * np.nextafter(step, 0.0)
+                if np.any(movement > amount):
+                    return None
+            change = matrix @ movement
+            if (
+                not np.isfinite(change).all()
+                or np.any(change > 1e-9)
+                or np.any(change[equality] < -1e-9)
+            ):
+                return None
+            amount = movement
+        if not np.any(amount > 1e-7):
+            return None
+        proposal = x.copy()
+        proposal[cols] -= np.sign(x[cols]) * amount
+        return proposal
+
+    def _certify_prices(
+        self, form: _StandardForm, x: Vector, prices: Vector, *, trim: bool = False
+    ) -> tuple[Solution, Certificate] | None:
+        """Test prices after removing caps and restoring all original bounds."""
+        original = form.recover(x)
+        w = prices[: len(self.lp.rhs)]
+        check = _certificate(self.lp, original, w)
+        if not (check.valid and check.dual <= 1e-9):
+            return None
+        if trim:
+            # A numerical failure in this optional tie-break must not
+            # discard the solution that already passed the economic tests.
+            try:
+                with np.errstate(over="raise", invalid="raise"):
+                    proposal = self._trim(form, x)
+            except (RuntimeError, FloatingPointError):
+                proposal = None
+            if proposal is not None:
+                adjusted = form.recover(proposal)
+                tested = _certificate(self.lp, adjusted, w)
+                if tested.valid and tested.dual <= 1e-9:
+                    self.trimmed = int(np.count_nonzero(abs(adjusted - original) > 1e-7))
+                    x, original, check = proposal, adjusted, tested
+        # A trial basis need not be dual feasible on the original LP.
+        # Prepare a dual basis only on reuse. Updates mutate rhs in place.
+        self.deferred = (replace(self.lp, rhs=self.lp.rhs.copy()), x)
+        return Solution(tuple(original.tolist()), "highs-screened", tuple(w.tolist())), check
+
+    def _move(
+        self,
+        form: _StandardForm,
+        x: Vector,
+        residual: Vector,
+        allowed: Mask,
+        rows: Mask,
+        budget: int,
+        *,
+        wider: bool,
+    ) -> Vector | None:
+        """Find a minimum-change correction for the selected rows.
+
+        Write x = x₀ + p - n, with p, n ≥ 0. Minimize sum(p + n) so the
+        zero correction starts dual feasible. Moving a decision absent
+        from these rows only increases this objective, so leave it at x₀.
+        """
+        from scipy import sparse
+
+        selected = form.a if rows.all() else form.a[rows]
+        keep = np.zeros_like(allowed)
+        keep[selected.indices] = True
+        keep &= allowed
+        self.columns = n = int(keep.sum())
+        if not n:
+            return None
+        a = selected[:, keep]
+        # For nonnegative variables n ≤ x₀ is sufficient. An optimal
+        # correction never increases and decreases the same variable.
+        upper = np.full(2 * n, np.inf)
+        upper[n:] = np.where(form.free[keep], np.inf, x[keep])
+        step = self._minimize(
+            sparse.hstack((a, -a), format="csr"),
+            np.ones(2 * n),
+            np.zeros(2 * n),
+            residual[rows],
+            form.equality[rows],
+            upper=upper,
+            pivot_limit=budget,
+            tighter_primal=wider,
+            presolve=False,
+        )
+        if step is None:
+            return None
+        candidate = x.copy()
+        candidate[keep] += step[:n] - step[n:]
+        return candidate
+
+    def _correct(
+        self, form: _StandardForm, hint: Estimate
+    ) -> tuple[Solution, Certificate] | None:
+        """Generate violated rows, then certify the original economic LP."""
+        if hint.point is None or hint.prices is None:
+            return None
+        x = hint.point
+        w = hint.prices[: len(self.lp.rhs)]
+        before = _certificate(self.lp, form.recover(x), w)
+        if (
+            before.dual > 1e-9
+            or max(before.gap, before.primal, before.complementarity) > 1e-4
+            or (x[~form.free] < 0).any()
+        ):
+            return None
+
+        def violated(slack: Vector) -> Mask:
+            return (slack < -1e-9) | (form.equality & (slack > 1e-9))
+
+        residual = form.b - form.a @ x
+        rows = violated(residual)
+        needs_change = bool(rows.any())
+        # Local retries spend up to 1,000 pivots in total. A retry on
+        # every row starts from scratch, and even a small proportion of
+        # disturbed balances can require thousands of pivots on a large
+        # LP. Scale its reserve up to 0.5% of the columns, with a hard
+        # cap so the economic trials keep most of the available work.
+        retry = min(10_000, max(1000, len(x) // 200))
+        stop = max(0, self.remaining - 1000 - retry)
+        # Each trial starts at the same point. A slightly tighter
+        # tolerance there leaves room for rounding when adding the move
+        # back to a large flow. A zero move cannot benefit from a retry.
+        for wider in (False, True):
+            if wider and not needs_change:
+                break
+            if wider or not needs_change:
+                rows[:] = True
+            allowed = form.free | (hint.variables > (1e-7 if wider else 1e-5))
+            reserve = 0 if wider else retry
+            for _ in range(1 if wider else 12):
+                budget = self.remaining - stop - reserve
+                if budget <= 0:
+                    break
+                candidate = self._move(form, x, residual, allowed, rows, budget, wider=wider)
+                if candidate is None:
+                    break
+                if not rows.all():
+                    missing = violated(form.b - form.a @ candidate) & ~rows
+                    if missing.any():
+                        rows |= missing
+                        continue
+                result = self._certify_prices(form, candidate, hint.prices, trim=True)
+                if result is not None:
+                    self.correction_rows = int(rows.sum())
+                    return result
+                break
+        return None
+
     def solve(self, form: _StandardForm, hint: Estimate) -> tuple[Solution, Certificate] | None:
+        if hint.refined_point is not None:
+            # Do not discard the original estimate if moving the decisions
+            # improved balance errors but disturbed a different condition.
+            candidate = replace(hint, point=hint.refined_point)
+            refined = self._correct(form, candidate)
+            if refined is not None:
+                self.corrected = self.refined = True
+                return refined
+        if hint.refined_pair is not None:
+            point, prices = hint.refined_pair
+            predicted = self._correct(form, replace(hint, point=point, prices=prices))
+            if predicted is not None:
+                self.corrected = self.refined = self.refined_prices = True
+                return predicted
+        corrected = self._correct(form, hint)
+        if corrected is not None:
+            self.corrected = True
+            return corrected
         a, b, c = form.a, form.b, form.c
         lower = np.where(form.free, -np.inf, 0.0)
         # Widen the restricted feasible region on retries. These guesses never
@@ -283,25 +604,15 @@ class _Trials:
                 continue
             x = np.zeros_like(c)
             x[keep] = values
-            original = form.recover(x)
-            # A full LP price vector can already certify this HiGHS optimum.
-            # Discard cap prices and test it in the original units, including
-            # reduced costs on every omitted column and every free variable.
             if hint.prices is not None:
-                w = hint.prices[: len(self.lp.rhs)]
-                check = _certificate(self.lp, original, w)
-                if check.valid and check.dual <= 1e-9:
-                    # An optimal restricted primal basis can still be dual
-                    # infeasible on the full LP. Prepare a dual basis only if
-                    # the caller reuses this LP. Updates mutate rhs in place.
-                    self.deferred = (replace(self.lp, rhs=self.lp.rhs.copy()), x)
-                    return Solution(
-                        tuple(original.tolist()), "highs-screened", tuple(w.tolist())
-                    ), check
+                certified = self._certify_prices(form, x, hint.prices)
+                if certified is not None:
+                    return certified
             # The primal restriction's own prices may misprice omitted columns.
             priced = self.price(self.lp, form, x)
             if priced is not None:
                 w, check = priced
+                original = form.recover(x)
                 return Solution(
                     tuple(original.tolist()), "highs-screened", tuple(w.tolist())
                 ), check
@@ -384,7 +695,17 @@ class ScreenedHighsBackend(HighsBackend):
             and (self._min_columns == 0 or _largest_component(lp.matrix) >= self._min_columns)
         )
 
-    def _solve_session(self, session: _Session, reused: bool) -> Solution:
+    def _solve_once(self, lp: LinearProgram) -> Solution:
+        """Solve a preassembled LP without a model layout or reusable basis."""
+        with self._lock:
+            self._session = None
+            self._lifted_for = None
+            try:
+                return self._solve_session(_LinearSession(lp, self._options), False)
+            finally:
+                self._deferred = None
+
+    def _solve_session(self, session: _LinearSession, reused: bool) -> Solution:
         hint = None
         attempt = None
         timing = 0.0
@@ -417,16 +738,13 @@ class ScreenedHighsBackend(HighsBackend):
             if hint is not None:
                 attempt = trials.solve(form, hint)
 
+        certificate: Certificate | None
         if attempt is not None:
             solution, certificate = attempt
             self._deferred = trials.deferred
             method = "screened"
         else:
-            start = session.h.getRunTime()
-            solution = session.solve()
-            trials.elapsed += session.h.getRunTime() - start
-            trials.solves += 1
-            certificate = None
+            solution, certificate = trials.full(session)
             method = "updated" if reused else ("fallback" if eligible else "direct")
         self.last_run = ScreeningStats(
             method,
@@ -438,5 +756,10 @@ class ScreenedHighsBackend(HighsBackend):
             trials.elapsed,
             certificate,
             certified_estimate_prices=trials.deferred is not None,
+            corrected_estimate=trials.corrected,
+            correction_rows=trials.correction_rows,
+            refined_estimate=trials.refined,
+            refined_prices=trials.refined_prices,
+            trimmed_columns=trials.trimmed,
         )
         return solution

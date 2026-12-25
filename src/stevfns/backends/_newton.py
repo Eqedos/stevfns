@@ -65,10 +65,15 @@ class _Pardiso:
         # A structural diagonal is always present and first in each upper row.
         self.diagonal = self.scatter[upper.indptr[:-1]]
 
-    def factor(self, values: Vector) -> None:
+    def factor(self, values: Vector, refine: bool) -> None:
         """Rescale the diagonal every step as the barrier weights diverge."""
         a = self.upper
-        self.scale: Vector = 1 / np.sqrt(np.maximum(1e-9, abs(values[self.diagonal])))
+        # Tiny diagonals on free variables and equalities can amplify a
+        # coupling by 1e9. Limit that factor to 100 when refining and
+        # correct for roundoff in the triangular solves on the same pattern.
+        floor = 1e-2 if refine else 1e-9
+        self.refinement_steps = 2 if refine else 0
+        self.scale: Vector = 1 / np.sqrt(np.maximum(floor, abs(values[self.diagonal])))
         d = self.scale
         a.data = values[self.scatter] * d[self.row] * d[a.indices]
         module = self.module
@@ -97,7 +102,9 @@ class _Pardiso:
 
     def solve(self, rhs: Vector) -> Vector:
         try:
-            x: Vector = self.engine.solve(self.scale * rhs)
+            x: Vector = self.engine.solve(
+                self.scale * rhs, max_iterative_refinement_steps=self.refinement_steps
+            )
         except self.module.PardisoError as exc:
             raise RuntimeError("PARDISO solve failed") from exc
         return self.scale * x
@@ -139,6 +146,25 @@ def _external_order(pattern: csc_matrix, factorization: Factorization) -> Indice
         metis = import_module("pymetis")
     except ImportError:
         return None if factorization == "pardiso" else _minimum_degree(graph)
+    # An investment or budget can connect thousands of local dispatch
+    # equations. Eliminating it early couples those equations to each other.
+    # Keep a small tail of the highest-degree vertices out of the recursive
+    # dissection. Limit the tail to sqrt(size) and never split a degree tie.
+    if factorization == "pardiso":
+        degree = np.diff(graph.indptr)
+        count = round(np.sqrt(size))
+        cutoff = max(np.sqrt(size), np.partition(degree, -count)[-count])
+        hubs = np.flatnonzero(degree > cutoff)
+        if len(hubs):
+            local = np.flatnonzero(degree <= cutoff)
+            subgraph = graph[local][:, local]
+            subgraph.sort_indices()
+            order = _dissect(subgraph, metis)
+            return np.concatenate((local[order], hubs[np.argsort(degree[hubs])]))
+    return _dissect(graph, metis)
+
+
+def _dissect(graph: csr_matrix, metis: Any) -> Indices:
     dtype = metis.zero_copy_dtype()
     adjacency = metis.CSRAdjacency(graph.indptr.astype(dtype), graph.indices.astype(dtype))
     order = metis.nested_dissection(adjacency, options=metis.Options(seed=42, nseps=2))[0]
@@ -170,9 +196,9 @@ class _Ordering:
             else None
         )
 
-    def factor(self, values: Vector, pivot: float) -> Any:
+    def factor(self, values: Vector, pivot: float, refine: bool) -> Any:
         if self.pardiso is not None:
-            self.pardiso.factor(values)
+            self.pardiso.factor(values, refine)
             return self.pardiso
 
         from scipy.sparse.linalg import splu
@@ -252,7 +278,15 @@ class NewtonSystem:
         self.u_terms = self.entries[start : start + len(self.ui)]
         self.v_terms = self.entries[start + len(self.ui) :]
 
-    def factor(self, d: Vector, s: Vector, regularization: float, pivot: float = 0.0) -> None:
+    def factor(
+        self,
+        d: Vector,
+        s: Vector,
+        regularization: float,
+        pivot: float = 0.0,
+        *,
+        refine: bool = False,
+    ) -> None:
         """Refresh only the diagonal-dependent weights and numerical factors."""
         local, hub, a, b = self.local, self.hub, self.a, self.b
         dj = d[self.j] + regularization
@@ -270,7 +304,7 @@ class NewtonSystem:
         np.multiply(self.uw, self.u[self.ui], out=self.u_terms)
         np.multiply(self.vw, self.v[self.vi], out=self.v_terms)
         values = np.bincount(self.scatter, self.entries).astype(np.float64, copy=False)
-        self.lu = self.ordering.factor(values, pivot)
+        self.lu = self.ordering.factor(values, pivot, refine)
 
     def solve(self, primal: Vector, dual: Vector) -> tuple[Vector, Vector]:
         """Solve for both blocks, recovering the eliminated components in LP order."""

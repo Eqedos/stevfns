@@ -25,6 +25,8 @@ from samples import (
     read_structure,
     span,
 )
+from stream import TableIndex, assemble_case
+from stream_tables import export_streamed
 
 import stevfns as st
 
@@ -135,16 +137,34 @@ def measure(
                 reusable=not args.fresh and len(args.scenarios) > 1,
             )
             read = perf_counter()
-            network, decisions = case.network()
+            if args.stream:
+                tables = TableIndex() if export is not None else None
+                assembly = assemble_case(case, tables=tables)
+            else:
+                network, decisions = case.network()
         else:
             case.select(scenario)
             read = perf_counter()
         placed = perf_counter()
-        result = network.optimize(backend=backend)
-        objective = result.objective
-        end = perf_counter()
-        violation, difference = case.audit(result, decisions)
-        audited = perf_counter()
+        if args.stream:
+            x, plan, objective, max_violation = assembly.solve(backend)
+            solver = plan.solver
+            if tables is None:
+                del plan
+            end = perf_counter()
+            violation, difference = assembly.audit(case, x, objective)
+            audited = perf_counter()
+            rows, columns = assembly.lp.matrix.shape
+            source_columns = sum(len(indices) for _, indices in assembly.decisions)
+        else:
+            result = network.optimize(backend=backend)
+            objective = result.objective
+            end = perf_counter()
+            violation, difference = case.audit(result, decisions)
+            audited = perf_counter()
+            solver, max_violation = result.solution.solver, result.max_violation
+            rows, columns = len(result.model.rows), len(result.model.variables)
+            source_columns = sum(len(item.states) for item in decisions)
         if scenario in targets:
             delta = abs(objective - targets[scenario])
             if not delta < 1e-6:
@@ -153,21 +173,20 @@ def measure(
                     f"(local {objective:.12g}, reference {targets[scenario]:.12g}, "
                     "required difference < 1e-6). Check the inputs and solver tolerances."
                 )
-        model = result.model
         data = {
             "scenario": scenario,
             "fresh": fresh,
             "objective": objective,
-            "solver": result.solution.solver,
+            "solver": solver,
             "reference": targets.get(scenario),
-            "max_violation": result.max_violation,
+            "max_violation": max_violation,
             "source_violation": violation,
             "source_objective_difference": difference,
             "assets": len(case.assets),
             "source_rows": len(case.balances),
-            "source_columns": sum(len(item.states) for item in decisions),
-            "columns": len(model.variables),
-            "rows": len(model.rows),
+            "source_columns": source_columns,
+            "columns": columns,
+            "rows": rows,
             "input_s": read - start,
             "translate_s": placed - read,
             "optimize_s": end - placed,
@@ -181,7 +200,11 @@ def measure(
         if export is not None:
             path = export / str(len(records) + 1)
             started = perf_counter()
-            export_tables(result, scenario, path)
+            if args.stream:
+                export_streamed(case, tables, plan, objective, scenario, path)
+                del plan, tables
+            else:
+                export_tables(result, scenario, path)
             data["export_s"] = perf_counter() - started
             data["tables"] = str(path)
         records.append(data)
@@ -190,7 +213,10 @@ def measure(
             f"    {data['optimize_s']:.4f}s optimize    {violation:.2g} source violation",
             flush=True,
         )
-        del result, model
+        if args.stream:
+            del assembly, x
+        else:
+            del result
     return records
 
 
@@ -219,6 +245,11 @@ def main() -> None:
     )
     parser.add_argument("--fresh", action="store_true", help="Rebuild for every scenario")
     parser.add_argument(
+        "--stream",
+        action="store_true",
+        help="Assemble affine assets one at a time for fresh screened solves",
+    )
+    parser.add_argument(
         "--defer-gc", action="store_true", help="Defer cyclic collection until each series ends"
     )
     parser.add_argument("--repeat", type=int, default=3, help="Independent series from scratch")
@@ -232,6 +263,10 @@ def main() -> None:
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("Expected at least one run")
+    if args.stream and args.backend != "screened":
+        parser.error("--stream requires --backend screened")
+    if args.stream and len(args.scenarios) > 1 and not args.fresh:
+        parser.error("Use --fresh with --stream for multiple scenarios")
     if args.backend != "highs" and (args.presolve != "choose" or args.solver != "choose"):
         parser.error("Specifying a native algorithm or presolve requires --backend highs")
     if args.backend != "screened" and args.factorization is not None:
@@ -310,6 +345,7 @@ def main() -> None:
         "primal_feasibility_tolerance": args.options.get("primal_feasibility_tolerance"),
         "dual_feasibility_tolerance": args.options.get("dual_feasibility_tolerance"),
         "fresh": args.fresh,
+        "stream": args.stream,
         "defer_gc": args.defer_gc,
         "runs": [],
         "series_wall_s": [],

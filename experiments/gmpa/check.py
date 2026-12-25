@@ -17,7 +17,14 @@ import cvxpy as cp
 import numpy as np
 import pandas as pd
 from adapter import Asset, Case, Endpoint, Expressions, load_case
-from benchmark import TimedHighs, defer_collection, highs_packages, measure, reference_targets
+from benchmark import (
+    TimedHighs,
+    defer_collection,
+    export_tables,
+    highs_packages,
+    measure,
+    reference_targets,
+)
 from samples import (
     TABLES,
     case_folder,
@@ -27,8 +34,128 @@ from samples import (
     scenario_folder,
     span,
 )
+from stream import TableIndex, assemble_case
+from stream_tables import export_streamed
 
 import stevfns as st
+from stevfns.backends._linear import assemble
+
+
+def compare_assembly(case: Case) -> None:
+    """Require exactly the same row and column order on the two affine paths."""
+    network, decisions = case.network()
+    model = network.compile()
+    expected = assemble(model)
+    labels = TableIndex()
+    streamed = assemble_case(case, tables=labels)
+    with np.testing.assert_raises_regex(ValueError, "new table index"):
+        assemble_case(case, tables=labels)
+    for d, (source, indices) in zip(decisions, streamed.decisions, strict=True):
+        assert source is d.source
+        np.testing.assert_array_equal(
+            indices, [model.columns["base", d.process, 0, state.name] for state in d.states]
+        )
+    lp = streamed.lp
+    assert lp.matrix.shape == expected.matrix.shape
+    for field in ("data", "indices", "indptr"):
+        np.testing.assert_array_equal(
+            getattr(lp.matrix, field), getattr(expected.matrix, field)
+        )
+    for field in ("rhs", "cost", "bounds", "equalities", "inequalities"):
+        np.testing.assert_array_equal(getattr(lp, field), getattr(expected, field))
+    assert streamed.constant == model.objective(np.zeros(len(lp.cost)))
+    if find_spec("highspy"):
+        backend = st.ScreenedHighsBackend(min_columns=0)
+        values, solution, objective, error = streamed.solve(backend)
+        assert error <= 1e-6
+        assert max(streamed.audit(case, values, objective)) < 1e-6
+        result = network.optimize(backend=st.HighsBackend())
+        assert math.isclose(objective, result.objective, rel_tol=0, abs_tol=1e-6)
+        # Use the same checked plan for both renderers. Equal-cost
+        # optima need not choose the same dispatch or shadow prices.
+        with TemporaryDirectory() as tmp:
+            plain, fast = Path(tmp) / "regular", Path(tmp) / "streamed"
+            export_tables(st.Result(model, solution, error), "trial", plain)
+            export_streamed(case, labels, solution, objective, "trial", fast)
+            for table in ("states", "flows", "balances", "costs"):
+                pd.testing.assert_frame_equal(
+                    pd.read_csv(fast / f"{table}.csv"),
+                    pd.read_csv(plain / f"{table}.csv"),
+                    check_dtype=False,
+                    atol=1e-12,
+                    rtol=1e-12,
+                )
+
+
+def check_streamed_cases() -> None:
+    case = fixture()
+    case.assets[0].cost += 17
+    compare_assembly(case)
+    case.select("4")
+    compare_assembly(case)
+    fixed = Case(
+        [
+            Asset("supply", 1, [Endpoint("fixed", 3, True, 1)]),
+            Asset("demand", 0, [Endpoint("fixed", 3, False, 1)]),
+        ],
+        {("fixed", 3): False},
+        lambda _: None,
+    )
+    compare_assembly(fixed)
+    # Unused components precede limits and flows in the scalar compiler.
+    # Inputs precede outputs even when assets enumerate their supplies first.
+    bids = cp.Variable(4, bounds=[np.array([1, 2, 0, 4]), np.array([3, 2, 8, 5])])
+    extra = cp.Variable(nonneg=True)
+    amount = cp.Parameter(value=2.0)
+    shifted = Case(
+        [
+            Asset(
+                "storage",
+                cp.maximum(cp.Constant(3.0), amount) * bids[0],
+                [
+                    Endpoint("x", 8, True, bids[2]),
+                    Endpoint("x", -2, False, extra),
+                    Endpoint("x", -2, True, extra),
+                    Endpoint("x", -2, True, bids[0]),
+                ],
+            ),
+            Asset("orders", 0, [Endpoint("x", -2, False, 2), Endpoint("x", 8, False, 5)]),
+        ],
+        {("x", -2): False, ("x", 8): False},
+        lambda _: None,
+    )
+    compare_assembly(shifted)
+    amount.value = 6.0
+    compare_assembly(shifted)
+    # Repeated indices must still refer to the same variable, with the
+    # complete domain of the vector even when some entries are unused.
+    factors = cp.Parameter(4, value=np.array([1.0, 2.0, 3.0, 4.0]))
+    hours = bids[2]
+    shifted.assets[0].cost = hours * factors[2] + factors[0] * hours + cp.sum(bids[1:3])
+    compare_assembly(shifted)
+    factors.value = np.array([6.0, 5.0, 4.0, 3.0])
+    compare_assembly(shifted)
+    shifted.assets[0].cost = bids[0] * extra
+    with np.testing.assert_raises(st.UnsupportedModelError):
+        assemble_case(shifted)
+    fixed = Case(
+        [
+            Asset("supply", 3, [Endpoint("x", -7, True, 5.0)]),
+            Asset("load", 2, [Endpoint("x", -7, False, 5.0)]),
+        ],
+        {("x", -7): False},
+        lambda _: None,
+    )
+    compare_assembly(fixed)
+    fixed.assets[1].endpoints[0].expr = 6
+    with np.testing.assert_raises_regex(st.OptimizationError, "infeasible"):
+        assemble_case(fixed)
+    x = cp.Variable(nonneg=True)
+    shared = Case([Asset("one", x), Asset("two", x)], {}, lambda _: None)
+    with np.testing.assert_raises_regex(st.UnsupportedModelError, "Cross-asset"):
+        assemble_case(shared)
+    with np.testing.assert_raises(st.UnsupportedModelError):
+        assemble_case(Case([Asset("binary", cp.Variable(boolean=True))], {}, lambda _: None))
 
 
 def fixture() -> Case:
@@ -86,6 +213,7 @@ def check_decision_domains() -> None:
         demand.value = float(name)
 
     case = Case([source, order], {("goods", 0): False, ("net", 1): False}, select)
+    compare_assembly(case)
     backends = [st.SciPyBackend(), st.CVXPYBackend()]
     if find_spec("highspy"):
         backends.extend([TimedHighs(), st.ScreenedHighsBackend(min_columns=0)])
@@ -169,6 +297,7 @@ def check_disabled_square_cost() -> None:
     )
     network, decisions = case.network()
     assert len(decisions) == 2
+    compare_assembly(case)
     for backend in [st.SciPyBackend(), st.CVXPYBackend()]:
         result = network.optimize(backend=backend)
         assert math.isclose(result.objective, 24.0, rel_tol=0, abs_tol=1e-6)
@@ -218,6 +347,10 @@ def check_peak_charges() -> None:
         {("EL", t): False for t in range(3)},
         lambda name: None,
     )
+    compare_assembly(case)
+    case.assets[0].cost = cp.max(cp.hstack([2.0, power[0] - 1, power[2]]))
+    compare_assembly(case)
+    case.assets[0].cost = cost
     network, decisions = case.network()
     assert len(decisions) == 1
     backends = [st.SciPyBackend(), st.CVXPYBackend()]
@@ -259,6 +392,7 @@ def check_partially_used_decisions() -> None:
         {("goods", 0): False},
         lambda name: None,
     )
+    compare_assembly(case)
     network, decisions = case.network()
     result = network.optimize(backend=st.SciPyBackend())
     assert len(result.states) == 3
@@ -483,6 +617,7 @@ def check_series() -> None:
             solver="choose",
             options={},
             fresh=fresh,
+            stream=False,
         )
         with patch("benchmark.load_case", side_effect=load) as loader:
             rows = measure(args, {"7": 36.0, "4": 54.0})
@@ -495,6 +630,14 @@ def check_series() -> None:
                 "direct",
                 "direct" if fresh else "updated",
             ]
+            if fresh:
+                args.stream = True
+                with patch("benchmark.load_case", side_effect=load) as loader:
+                    streamed = measure(args, {"7": 36.0, "4": 54.0})
+                assert loader.call_count == 2
+                for left, right in zip(rows, streamed, strict=True):
+                    for field in ("objective", "source_columns", "rows", "columns", "solver"):
+                        assert left[field] == right[field]
 
 
 def check_collection() -> None:
@@ -519,6 +662,7 @@ def check_export(folder: Path) -> None:
         backend="scipy",
         options={},
         fresh=False,
+        stream=False,
     )
     output = folder / "tables"
     with patch("benchmark.load_case", return_value=fixture()):
@@ -539,6 +683,29 @@ def check_export(folder: Path) -> None:
     ):
         measure(args, {"7": 0}, folder / "rejected")
     assert not (folder / "rejected").exists()
+    if find_spec("highspy"):
+        args.backend = "screened"
+        args.factorization = "superlu"
+        args.stream = args.fresh = True
+
+        def load(*params, **kwargs):
+            case = fixture()
+            case.select(params[2])
+            return case
+
+        with patch("benchmark.load_case", side_effect=load):
+            rows = measure(args, {"7": 36.0, "4": 54.0}, folder / "fresh")
+            for i, row in enumerate(rows, 1):
+                assert row["export_s"] >= 0
+                path = folder / "fresh" / str(i)
+                for name in ("states", "flows", "balances", "costs"):
+                    saved = pd.read_csv(path / f"{name}.csv", dtype={"scenario": str})
+                    assert set(saved.scenario) == {row["scenario"]}
+                assert math.isclose(saved.weighted_cost.sum(), row["objective"])
+                assert pd.read_csv(path / "balances.csv").dual.notna().all()
+            with np.testing.assert_raises(RuntimeError):
+                measure(args, {"7": 0}, folder / "invalid")
+            assert not (folder / "invalid").exists()
 
 
 def check_distributions() -> None:
@@ -569,6 +736,7 @@ def run() -> None:
         check_export(Path(folder))
         check_single_scenario(Path(folder))
     check_distributions()
+    check_streamed_cases()
     check_decision_domains()
     check_piecewise_costs()
     check_peak_charges()

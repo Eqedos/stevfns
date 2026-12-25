@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import math
-from collections.abc import MutableMapping
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
 
-from stevfns.expressions import Call, Constant, Expr
+from stevfns.expressions import Call, Constant, Expr, State
 from stevfns.model import Model, Ref, Row
 from stevfns.solution import UnsupportedModelError, check_fixed_row
 
@@ -18,28 +18,37 @@ if TYPE_CHECKING:
     from scipy.sparse import csr_matrix
 
 
-def _accumulate(rule: Expr, scale: float, coefficients: MutableMapping[int, float]) -> float:
-    """Add scaled linear coefficients in place and return the constant part."""
+def _accumulate(
+    rule: Expr,
+    scale: float,
+    coefficients: MutableMapping[int, float],
+    column: Callable[[State], int] | None = None,
+) -> float:
+    """Accumulate affine terms, optionally indexing a single occurrence's states."""
     if isinstance(rule, Constant):
         return scale * rule.value
     if isinstance(rule, Ref):
         coefficients[rule.index] = coefficients.get(rule.index, 0.0) + scale
+        return 0.0
+    if column is not None and isinstance(rule, State):
+        index = column(rule)
+        coefficients[index] = coefficients.get(index, 0.0) + scale
         return 0.0
     if isinstance(rule, Call):
         if rule.op == "add":
             left, right = rule.args
             return math.fsum(
                 (
-                    _accumulate(left, scale, coefficients),
-                    _accumulate(right, scale, coefficients),
+                    _accumulate(left, scale, coefficients, column),
+                    _accumulate(right, scale, coefficients, column),
                 )
             )
         if rule.op == "mul":
             left, right = rule.args
             if isinstance(left, Constant):
-                return _accumulate(right, scale * left.value, coefficients)
+                return _accumulate(right, scale * left.value, coefficients, column)
             if isinstance(right, Constant):
-                return _accumulate(left, scale * right.value, coefficients)
+                return _accumulate(left, scale * right.value, coefficients, column)
     raise UnsupportedModelError("Linear backends require affine rules. Try CVXPYBackend.")
 
 

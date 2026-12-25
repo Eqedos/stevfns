@@ -7,6 +7,8 @@
   `uv run pytest --cov` before handing off. Keep the lockfile in sync.
 - Update this file whenever a change establishes a durable design rule or alters
   the development workflow. Keep usage examples in the README and examples folder.
+- Record user-visible changes in `docs/release-notes.md`. Keep optional
+  pre-commit hooks aligned with CI and use the project's locked tools.
 - Keep CI's versions and supported Python range consistent with pyproject.toml.
   Check `uv build --no-sources` and a clean wheel install after packaging changes.
   Exercise runnable examples in tests and compare both backends on shared models.
@@ -26,6 +28,14 @@
   and distinguish fresh solves from updates. Preserve each source variable's
   shape and bounds, including unused components. Check source domains without
   projecting the returned values before replay.
+  For streamed GMPA solves, compare the assembled LP with the full compiler.
+  Preserve row, column and coefficient order, including the source variable
+  map. Index cost terms, unused states, limits, inputs and outputs in this
+  order within each occurrence. Combine asset contributions
+  before checking fixed balances and keep the one-shot solve independent
+  of update sessions. For streamed exports, label decisions one asset
+  at a time, keep prices in global balance order and compare all four
+  tables against the regular renderer for the same solution.
   In the GMPA importer, accept a disabled sum of squares only after checking
   that its source coefficient is exactly zero. Preserve its decision domain.
   Rebuild the network when cost parameters change.
@@ -52,6 +62,18 @@
 - Treat interior estimates as hints. Check screened solutions against every
   original row, column and bound, including dual feasibility, objective gap
   and complementarity. Fall back to the full LP if certification fails.
+  A correction LP only proposes a plan. Certify the economic objective and
+  original prices independently and never reuse the correction basis.
+  After each partial correction, check all rows for new violations and
+  include all eligible decisions touching the expanded row set.
+  Preserve the original estimate and prices when refining feasibility.
+  Check a joint prediction with its own prices. Retry the original point
+  and prices if the refined proposals fail certification.
+  To trim excess after correction, hold all nonzero-cost decisions fixed
+  and move only toward zero along feasible, unbounded directions. Keep
+  the certified plan unless its replacement passes the same checks.
+  When confirming a borderline HiGHS infeasibility, discard the old basis,
+  keep the original tolerances and independently certify the full retry.
   Run `uv run --locked --extra screened pytest` to exercise nested dissection.
   Keep PARDISO optional and reuse its symbolic analysis only within a fixed
   Newton pattern. Test both factorizations with `uv run --locked --extra

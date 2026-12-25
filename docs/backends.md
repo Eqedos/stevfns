@@ -112,14 +112,21 @@ result contains the original decisions, expressions and row prices.
 Screening targets sparse LPs with at least `min_columns` connected
 decisions (default 25,000). Independent small problems and dense LPs go
 directly to HiGHS. The interior iteration proposes columns to keep and
-limits that may bind. HiGHS solves a restricted primal LP. If the estimated
-prices cannot certify this solution, HiGHS solves a restricted dual LP too.
+limits that may bind. HiGHS can first try a small correction to a close
+PARDISO estimate. If that step is skipped or fails its checks, HiGHS
+solves a restricted primal LP. If the estimated prices cannot certify
+this solution, HiGHS solves a restricted dual LP too.
 Before accepting a solution the backend checks every original LP row and bound, dual
 feasibility, the absolute primal-dual gap and the sum of absolute
 complementarity products. All four errors must be at most 1e-7 in the
 unscaled LP. On failure it solves the unrestricted LP with HiGHS.
 Piecewise rules also get a check against the original objective and
 constraints. The native primal and dual feasibility tolerances are 1e-9.
+If the full solve reports infeasibility with a positive maximum primal
+violation of at most 1e-7, the screened backend discards the basis and
+retries the original LP once with presolve off. This can resolve a
+rounding error when HiGHS reconstructs a solution after presolve. The
+retry uses the same tolerances and must pass the full certificate.
 
 Some large models need more than 160 interior iterations to identify a
 useful restriction. At that point the estimator can continue in blocks of
@@ -134,7 +141,8 @@ Reuse the backend for cost and right-hand side changes. Inspect
 `backend.last_run.method` after a nonconstant solve to see whether screening
 succeeded (`screened`), the full LP ran directly (`direct`), a screen
 failed (`fallback`), or an existing LP was reoptimized (`updated`).
-`last_run.certificate` describes a successful screen. Compare end-to-end
+`last_run.certificate` describes a successful screen or a certified full
+retry. Compare end-to-end
 times on your cases, since estimating a solution can cost more than a
 direct solve and a fallback pays for both.
 
@@ -159,10 +167,19 @@ thread settings alone.
 PARDISO reuses the sparse analysis across iterations and rescales the
 system before each numerical factorization. The estimator checks how much
 primal and dual residuals each contribute to the objective gap. When those
-contributions are large relative to a small complementarity gap, it reduces
-the diagonal regularization on large decisions and prices. The estimator
-allows up to 64 steps without improvement during this refinement within
-the same overall iteration limit. In the last restricted primal trial,
+contributions are large relative to a small complementarity gap, or the
+gap falls below 0.1 while accuracy is still poor, it reduces the diagonal
+regularization on large decisions and prices, caps the scaling of small
+diagonals and refines the linear solves. Near convergence it ranks
+estimates by the largest residual, both gaps and the sum of absolute
+residual contributions to cost. This lets it recognize a better plan
+when a large flow has reached its rounding limit. The final certificate
+always uses the original unscaled LP. The estimator allows up to 64
+steps without improvement when refinement starts far from its target.
+When the barrier products already sum to less than 1e-7 but the error
+score is still between 5e-8 and 1e-4, it can allow twelve steps instead
+of six for the row residuals to settle. The overall limit is unchanged.
+In the last restricted primal trial,
 HiGHS can reconsider which inequalities bind. The resulting estimate
 can supply candidate prices. They must pass all four checks above and
 have dual infeasibility at most 1e-9. HiGHS still solves for the decisions.
@@ -171,3 +188,58 @@ prepares the old dual basis and then solves the updated full LP. Include
 that work when measuring a series of scenarios. Check
 `backend.last_run.certified_estimate_prices` to see whether the estimate
 supplied the prices on the most recent solve.
+
+If the PARDISO estimate stalls short of its target, the estimator can
+take one extra Newton step to improve feasibility. It recomputes the
+balance errors in original units and keeps the estimated prices fixed.
+The candidate must reduce the worst violation without increasing the
+sum of absolute row residuals weighted by price.
+
+Sometimes improving feasibility alone leaves too much cost in small
+nonzero decisions. Near the certificate threshold the estimator can also
+predict decisions and prices together, then correct the balance residual
+using the same factors. HiGHS tries the feasibility proposal first. Each
+attempt must pass the full original LP checks with its own prices.
+The original estimate remains available if both proposals fail.
+`backend.last_run.refined_estimate` is true when a correction from either
+proposal passes. `refined_prices` identifies the joint proposal.
+
+For a close estimate, HiGHS can minimize the sum of absolute changes to
+the proposed decisions. The first correction uses violated rows and the
+selected decisions that can affect them. All other decisions retain their
+estimated values. If a change disturbs another balance or limit, the next
+trial includes that row and its eligible decisions. If a local correction
+fails or reaches 12 rounds, the solver can retry on all rows with a wider
+set of decisions. This last correction uses a tighter primal tolerance
+of 5e-10 to leave room for rounding. Each proposed point gets up to 1,000
+simplex iterations for local corrections. The wider retry can use any
+remaining iterations plus one iteration per 200 standard-form variables,
+with a minimum of 1,000 and a maximum of 10,000 reserved iterations.
+All attempts share the overall screening budget.
+
+A small change alone says nothing about economic optimality.
+The adjusted decisions and estimated prices must pass the same checks
+on the original objective, constraints and bounds, including the 1e-9
+dual threshold. When this succeeds, `backend.last_run.corrected_estimate`
+is true. The fields `correction_rows` and `primal_columns` count the rows
+and decisions in the last successful correction. The initial interior
+estimate and final checks still use the complete problem.
+
+### Unused capacity with zero cost
+
+If installing capacity costs nothing and there is no upper limit, an
+interior estimate can leave a large amount of unused capacity in a plan
+that already has the optimal cost. After a successful correction the
+backend can solve a small second LP. It seeks to reduce absolute values
+along directions that could otherwise grow indefinitely at zero cost.
+Every decision with a nonzero objective coefficient stays fixed, even
+when the coefficient is very small. The solver keeps all original limits
+and balances and never moves a decision past zero.
+
+The second LP can use up to 1,000 of the remaining simplex iterations.
+Its prices and basis are discarded. The revised plan must pass the full
+certificate using the original costs and the previously certified prices.
+If it fails, the earlier certified plan stands. The field
+`backend.last_run.trimmed_columns` counts changes larger than 1e-7.
+This tie-break can remove excess stock. It does not make a dispatch or
+investment plan unique.

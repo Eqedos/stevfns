@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import sys
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
@@ -22,17 +22,25 @@ import pandas as pd
 from samples import TABLES, case_folder, read_structure, scenario_folder
 
 import stevfns as st
+from stevfns.expressions import _number
 
 
 def _sum(terms):
     """Bound expression depth even when a cost spans hundreds of hours."""
-    terms = list(terms)
+    if not isinstance(terms, list):
+        terms = list(terms)
     if not terms:
         return 0.0
     while len(terms) > 1:
         n = len(terms) - len(terms) % 2
         terms = [terms[i] + terms[i + 1] for i in range(0, n, 2)] + terms[n:]
     return terms[0]
+
+
+def _maximum(left, right):
+    if isinstance(left, st.Expr) or isinstance(right, st.Expr):
+        return st.maximum(left, right)
+    return max(_number(left), _number(right))
 
 
 @dataclass
@@ -49,7 +57,7 @@ class Expressions:
         self.process = process
         self.decisions = decisions
         self.cache = {}
-        self.limits = []
+        self.envelopes = []
         self.peaks = 0
         self.components = 0
         self.names = {"peak"}  # Reserved for the dispatch envelope.
@@ -86,14 +94,23 @@ class Expressions:
         return np.array(states, dtype=object) if var.ndim else states[0]
 
     def convert(self, expr):
+        key = id(expr)
+        if key in self.cache:
+            return self.cache[key]
         if not isinstance(expr, cp.Expression):
             return float(expr)
-        key = id(expr)
-        if key not in self.cache:
-            self.cache[key] = self._convert(expr)
-        return self.cache[key]
+        # Most hourly flows just read one element of a cached vector.
+        # Keep the source vector instead of a cache entry per subscript.
+        if type(expr).__name__ == "index" and len(expr.key) == 1:
+            part = self.convert(expr.args[0])[expr.key]
+            return part if expr.ndim else part.item()
+        value = self._convert(expr)
+        self.cache[key] = value
+        return value
 
     def _convert(self, expr):
+        if type(expr).__name__ == "multiply":
+            return self.convert(expr.args[0]) * self.convert(expr.args[1])
         if isinstance(expr, cp.Variable):
             return self.variable(expr)
         if isinstance(expr, cp.Parameter | cp.Constant):
@@ -104,9 +121,6 @@ class Expressions:
         args = [self.convert(a) for a in expr.args]
         x = args[0]
         match type(expr).__name__:
-            case "index" if len(expr.key) == 1:
-                part = x[expr.key]
-                return part if expr.ndim else part.item()
             case "Promote":
                 return np.broadcast_to(x, expr.shape)
             case "reshape" if expr.args[0].ndim <= 1 and expr.ndim <= 1:
@@ -123,12 +137,10 @@ class Expressions:
             case "maximum":
                 # Keep the expression intact so the backend can check its
                 # direction after accounting for the sign of each endpoint.
-                maximum = np.frompyfunc(st.maximum, 2, 1)
+                maximum = np.frompyfunc(_maximum, 2, 1)
                 for other in args[1:]:
                     x = maximum(x, other)
                 return x
-            case "multiply":
-                return x * args[1]
             case "DivExpression" if expr.args[1].is_constant():
                 if np.any(np.asarray(args[1]) == 0):
                     raise ValueError("GMPA division by zero")
@@ -154,8 +166,13 @@ class Expressions:
             raise st.UnsupportedModelError("Expected a scalar peak over a vector")
         bound = st.State(f"peak[{self.peaks}]", lower=-math.inf)
         self.peaks += 1
-        self.limits.extend(value - bound for value in self.convert(peak.args[0]))
+        self.envelopes.append((self.convert(peak.args[0]), bound))
         return bound
+
+    @property
+    def limits(self) -> list[st.Expr]:
+        """Materialize scalar peak constraints only for the process compiler."""
+        return [v - bound for values, bound in self.envelopes for v in values]
 
     def _square_charge(self, term, rate):
         """Recognize only a sum of squares of an untransformed real decision."""
@@ -243,6 +260,20 @@ class Case:
     balances: dict[tuple[str, int], bool]
     select: Callable[[str], None]
 
+    def _endpoints(self, asset: Asset, rules: Expressions, *, fresh: bool) -> dict:
+        """Group flows by endpoint and direction, reading budgets once for fresh LPs."""
+        endpoints = defaultdict(list)
+        for e in asset.endpoints:
+            surplus = e.output and self.balances[e.resource, e.time]
+            if e.dynamic:
+                if not e.expr.is_constant() or e.expr.ndim:
+                    raise st.UnsupportedModelError("Expected a scalar budget")
+                flow = e.read(0, "base") if fresh else st.Parameter(e.read)
+            else:
+                flow = rules.flow(e.expr, surplus=surplus)
+            endpoints[e.resource, e.time, e.output].append(flow)
+        return endpoints
+
     def network(self) -> tuple[st.Network, list[Decision]]:
         """Place each asset once and use arrow offsets for the full trajectory."""
         network = st.Network()
@@ -259,16 +290,7 @@ class Case:
         for asset in self.assets:
             rules = Expressions(asset.name, decisions)
             cost = rules.cost(asset.cost)
-            endpoints = defaultdict(list)
-            for e in asset.endpoints:
-                surplus = e.output and self.balances[e.resource, e.time]
-                if e.dynamic:
-                    if not e.expr.is_constant() or e.expr.ndim:
-                        raise st.UnsupportedModelError("Expected a scalar budget")
-                    flow = st.Parameter(e.read)
-                else:
-                    flow = rules.flow(e.expr, surplus=surplus)
-                endpoints[e.resource, e.time, e.output].append(flow)
+            endpoints = self._endpoints(asset, rules, fresh=False)
             inputs, outputs, connections = {}, {}, {}
             for i, ((resource, time, output), flows) in enumerate(endpoints.items()):
                 port = str(i)
@@ -293,14 +315,24 @@ class Case:
 
     def audit(self, result: st.Result, decisions: list[Decision]) -> tuple[float, float]:
         """Replay the local solution against all original, unlifted asset rules."""
-        worst = 0.0
-        for d in decisions:
+
+        def values(d: Decision) -> np.ndarray:
             cols = [result.model.columns["base", d.process, 0, s.name] for s in d.states]
-            values = np.array([result.solution.values[c] for c in cols]).reshape(d.source.shape)
+            return np.array([result.solution.values[c] for c in cols])
+
+        return self.replay(((d.source, values(d)) for d in decisions), result.objective)
+
+    def replay(
+        self, decisions: Iterable[tuple[cp.Variable, np.ndarray]], objective: float
+    ) -> tuple[float, float]:
+        """Evaluate original assets on their exact source-shaped decisions."""
+        worst = 0.0
+        for source, raw in decisions:
+            values = raw.reshape(source.shape)
             # Check the source domain independently, then replay the actual
             # decisions, preserving any discrepancy in the flows and costs.
-            worst = max(worst, float(np.max(abs(d.source.project(values) - values))))
-            d.source.save_value(values)
+            worst = max(worst, float(np.max(abs(source.project(values) - values))))
+            source.save_value(values)
         residuals = defaultdict(list)
         for asset in self.assets:
             for e in asset.endpoints:
@@ -317,7 +349,7 @@ class Case:
             float(a.cost.value if isinstance(a.cost, cp.Expression) else a.cost)
             for a in self.assets
         )
-        gap = abs(cost - result.objective)
+        gap = abs(cost - objective)
         if not (worst < 1e-6 and gap < 1e-6):
             raise ValueError(f"Source violation {worst}, objective difference {gap}")
         return worst, gap

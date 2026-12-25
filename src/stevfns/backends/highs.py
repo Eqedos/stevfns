@@ -17,21 +17,20 @@ from stevfns.solution import (
     check_fixed_rows,
 )
 
-from ._linear import assemble, objective_vector, row_data
+from ._linear import LinearProgram, assemble, objective_vector, row_data
 
 
-class _Session:
-    """One native instance and the exact compiled model it currently represents."""
+class _LinearSession:
+    """One native instance and the exact LP loaded in it."""
 
-    def __init__(self, model: Model, options: dict[str, Any]) -> None:
+    def __init__(self, lp: LinearProgram, options: dict[str, Any]) -> None:
         try:
             hs = import_module("highspy")
         except ImportError as exc:
             raise ImportError("Install stevfns[highs] for HighsBackend") from exc
 
         self._hs = hs
-        self.model = model
-        self.lp = lp = assemble(model)
+        self.lp = lp
         if lp.integer is not None:
             raise UnsupportedModelError(
                 "HighsBackend supports continuous LPs. Try SciPyBackend."
@@ -43,7 +42,7 @@ class _Session:
         self._check(
             h.addCols(len(lp.cost), lp.cost, lp.bounds[:, 0], lp.bounds[:, 1], 0, [], [], [])
         )
-        if model.rows:
+        if len(lp.rhs):
             lower = np.full(len(lp.rhs), -math.inf)
             lower[lp.equalities] = lp.rhs[lp.equalities]
             a = lp.matrix
@@ -58,6 +57,34 @@ class _Session:
         # Even a warning on input can mean HiGHS changed the matrix.
         if status != self._hs.HighsStatus.kOk:
             raise OptimizationError("solver_error", f"HiGHS rejected LP data ({status})")
+
+    def solve(self) -> Solution:
+        h, hs = self.h, self._hs
+        status = h.run()
+        result = h.getModelStatus()
+        if result != hs.HighsModelStatus.kOptimal or status == hs.HighsStatus.kError:
+            reason = {
+                hs.HighsModelStatus.kInfeasible: "infeasible",
+                hs.HighsModelStatus.kUnbounded: "unbounded",
+                hs.HighsModelStatus.kUnboundedOrInfeasible: "unbounded_or_infeasible",
+                hs.HighsModelStatus.kTimeLimit: "limit",
+                hs.HighsModelStatus.kIterationLimit: "limit",
+            }.get(result, "solver_error")
+            raise OptimizationError(reason, h.modelStatusToString(result))
+        solution = h.getSolution()
+        if not solution.value_valid or not solution.dual_valid:
+            raise OptimizationError("invalid_solution", "HiGHS returned incomplete LP results")
+        return Solution(
+            tuple(solution.col_value), "highs", tuple(-v for v in solution.row_dual)
+        )
+
+
+class _Session(_LinearSession):
+    """Keep the compiled layout only for a reusable model."""
+
+    def __init__(self, model: Model, options: dict[str, Any]) -> None:
+        self.model = model
+        super().__init__(assemble(model), options)
 
     def update(self, model: Model) -> bool:
         """Retain the basis only across matching columns and row coefficients."""
@@ -105,26 +132,6 @@ class _Session:
             self.lp.rhs[rows] = bounds
         self.model = model
         return True
-
-    def solve(self) -> Solution:
-        h, hs = self.h, self._hs
-        status = h.run()
-        result = h.getModelStatus()
-        if result != hs.HighsModelStatus.kOptimal or status == hs.HighsStatus.kError:
-            reason = {
-                hs.HighsModelStatus.kInfeasible: "infeasible",
-                hs.HighsModelStatus.kUnbounded: "unbounded",
-                hs.HighsModelStatus.kUnboundedOrInfeasible: "unbounded_or_infeasible",
-                hs.HighsModelStatus.kTimeLimit: "limit",
-                hs.HighsModelStatus.kIterationLimit: "limit",
-            }.get(result, "solver_error")
-            raise OptimizationError(reason, h.modelStatusToString(result))
-        solution = h.getSolution()
-        if not solution.value_valid or not solution.dual_valid:
-            raise OptimizationError("invalid_solution", "HiGHS returned incomplete LP results")
-        return Solution(
-            tuple(solution.col_value), "highs", tuple(-v for v in solution.row_dual)
-        )
 
 
 class HighsBackend:

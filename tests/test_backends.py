@@ -3,6 +3,25 @@ import math
 import pytest
 
 import stevfns as st
+from stevfns.backends._linear import _accumulate
+
+
+def test_index_states_in_first_use_order_when_accumulating_affine_terms():
+    first, second, third = st.State("a"), st.State("b"), st.State("c")
+    rule = 2 * (second + first) + third * 3 - 2 * second + 5
+    slots = {}
+
+    def column(state):
+        return slots.setdefault(state.name, len(slots))
+
+    coefficients = {}
+    assert _accumulate(rule, -1, coefficients, column) == -5
+    assert slots == {"b": 0, "a": 1, "c": 2}
+    assert list(coefficients.items()) == [(0, 0), (1, -2), (2, -3)]
+    with pytest.raises(st.UnsupportedModelError):
+        _accumulate(first * second, 1, {}, column)
+    with pytest.raises(st.UnsupportedModelError):
+        _accumulate(first, 1, {})
 
 
 @pytest.fixture(params=[st.SciPyBackend(), st.CVXPYBackend()], ids=["highs", "cvxpy"])
