@@ -149,6 +149,59 @@ class Expressions:
             case _:
                 raise st.UnsupportedModelError(f"Unsupported GMPA expression {type(expr)}")
 
+    def _peak(self, peak):
+        if peak.axis is not None or peak.ndim or peak.args[0].ndim != 1:
+            raise st.UnsupportedModelError("Expected a scalar peak over a vector")
+        bound = st.State(f"peak[{self.peaks}]", lower=-math.inf)
+        self.peaks += 1
+        self.limits.extend(value - bound for value in self.convert(peak.args[0]))
+        return bound
+
+    def _square_charge(self, term, rate):
+        """Recognize only a sum of squares of an untransformed real decision."""
+        if type(term).__name__ != "Sum" or term.axis is not None:
+            return None
+        square = term.args[0]
+        if (
+            type(square).__name__ not in {"power", "PowerApprox"}
+            or not isinstance(square.p, cp.Constant)
+            or square.p.value != 2
+            or not isinstance(square.args[0], cp.Variable)
+        ):
+            return None
+        # Compare before conversion to float. A nonzero extended-precision
+        # parameter can otherwise underflow to zero and hide a quadratic cost.
+        if rate.value is None or not np.isfinite(rate.value):
+            raise ValueError(f"Missing or nonfinite value for {rate.name()}")
+        if rate.value != 0:
+            raise st.UnsupportedModelError("A nonzero quadratic charge requires a QP solver")
+        # Retain its full domain even if the variable has no other use.
+        self.convert(square.args[0])
+        return 0.0
+
+    def cost(self, expr):
+        """Translate additive peak charges and explicitly disabled square costs."""
+        if isinstance(expr, cp.max):
+            return self._peak(expr)
+        if type(expr).__name__ == "AddExpression":
+            return _sum(self.cost(term) for term in expr.args)
+        if type(expr).__name__ == "multiply" and not expr.ndim:
+            left, right = expr.args
+            for term, rate in ((left, right), (right, left)):
+                if not isinstance(rate, cp.Constant | cp.Parameter) or rate.ndim:
+                    continue
+                if isinstance(term, cp.max):
+                    weight = self.convert(rate)
+                    if weight < 0:
+                        raise st.UnsupportedModelError("Expected a nonnegative peak charge")
+                    if not math.isfinite(weight) or (weight == 0 and rate.value != 0):
+                        raise st.UnsupportedModelError("The peak charge is outside float range")
+                    return weight * self._peak(term)
+                charge = self._square_charge(term, rate)
+                if charge is not None:
+                    return charge
+        return self.convert(expr)
+
     def flow(self, expr, *, surplus):
         # All peak constraints in these assets are supplies of the form
         # capacity - max(dispatch) to a curtailing node. A local epigraph
@@ -160,17 +213,12 @@ class Expressions:
             and type(expr.args[1]).__name__ == "NegExpression"
             and isinstance(expr.args[1].args[0], cp.max)
         ):
-            peak = expr.args[1].args[0]
-            if peak.axis is not None or peak.ndim or peak.args[0].ndim != 1:
-                raise st.UnsupportedModelError("Expected a scalar peak over a vector")
-            bound = st.State(f"peak[{self.peaks}]", lower=-math.inf)
-            self.peaks += 1
-            self.limits.extend(value - bound for value in self.convert(peak.args[0]))
+            bound = self._peak(expr.args[1].args[0])
             return self.convert(expr.args[0]) - bound
         return self.convert(expr)
 
 
-@dataclass
+@dataclass(slots=True)
 class Endpoint:
     resource: str
     time: int
@@ -210,7 +258,7 @@ class Case:
         decisions = {}
         for asset in self.assets:
             rules = Expressions(asset.name, decisions)
-            cost = rules.convert(asset.cost)
+            cost = rules.cost(asset.cost)
             endpoints = defaultdict(list)
             for e in asset.endpoints:
                 surplus = e.output and self.balances[e.resource, e.time]
@@ -289,9 +337,14 @@ def source_network(repository: Path) -> ModuleType:
 
 
 def load_case(
-    repository: Path, case: str, scenario: str, *, timesteps: int | None = None
+    repository: Path,
+    case: str,
+    scenario: str,
+    *,
+    timesteps: int | None = None,
+    reusable: bool = True,
 ) -> Case:
-    """Use a trusted checkout's own CSV loaders and technology definitions."""
+    """Keep the source loader for budget changes only when requested."""
     root = repository.resolve()
     folder = case_folder(root, case)
     params = scenario_folder(folder, scenario)
@@ -309,9 +362,15 @@ def load_case(
         def attach_output_edge(self, edge):
             self.output_edges[edge] = registry.active
 
+    resources = {}
+    times = {}
+
     class Registry(source.Network_STEVFNs):
         def extract_node(self, location, kind, time):
-            key = (f"{kind}@{location}", int(time))
+            # Many hours refer to the same resource. Store each name once.
+            name = f"{kind}@{location}"
+            hour = int(time)
+            key = (resources.setdefault(name, name), times.setdefault(hour, hour))
             if key not in self.nodes:
                 self.nodes[key] = Node()
             return self.nodes[key]
@@ -327,7 +386,6 @@ def load_case(
         registry.active = i
         asset.build()
         assets.append(Asset(f"{i}:{asset.asset_name}", asset.cost))
-    times = [t for _, t in registry.nodes]
     registry.system_structure_properties["simulated_timesteps"] = max(times) - min(times) + 1
     registry.scenario_name = scenario
     # Match the source input order but propagate any missing asset parameters.
@@ -361,4 +419,17 @@ def load_case(
             assets[owner].endpoints.append(
                 Endpoint(resource, time, True, edge.extract_flow(), owner in budgets)
             )
+        if not reusable:
+            # Every endpoint now has its original CVXPY expression. Break
+            # node-edge cycles even when cyclic garbage collection is deferred.
+            node.output_edges.clear()
+            node.input_edges.clear()
+    if not reusable:
+        registry.nodes.clear()
+        registry.assets.clear()
+
+        def single_scenario(name: str) -> None:
+            raise ValueError("Reload this single-scenario case to change its budget")
+
+        return Case(assets, balances, single_scenario)
     return Case(assets, balances, select)

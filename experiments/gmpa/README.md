@@ -147,13 +147,23 @@ arrows connect to the original resource times. The adapter preserves
 location, conversion losses, stock continuity, equality balances and
 curtailment overrides. It combines parallel ports at the same endpoint.
 For a curtailing resource supplied with capacity minus peak dispatch,
-a local peak state bounds each dispatch from above. This handles the
-samples' vector reduction `cp.max(dispatch)`. For elementwise
+a local peak state bounds each dispatch from above. The same construction
+supports an additive charge on a vector's peak in the objective, such as
+`rate * cp.max(dispatch) + price * cp.sum(dispatch)`. Here `rate` must be a
+nonnegative scalar constant or parameter. A negative rate would reward
+overstating the peak, so the importer rejects it. For elementwise
 `cp.maximum` and `cp.abs`, use `--backend screened`. The backend can
 lift these into LP constraints in convex costs and compatible inequalities.
 Exact balance rows still require affine expressions. For example, a
 tiered cost can use `cp.sum(cp.maximum(2 * x, 3 * x - 50))`. See the
 [supported LP reformulations](../../docs/backends.md#screened-highs).
+
+Some heater definitions include an optional charge
+`rate * cp.sum(cp.power(flow, 2))`. The importer accepts this term only
+when `rate` is a scalar constant or parameter with value **exactly zero**
+and `flow` is a real continuous decision. It preserves the decision and
+its bounds. Even a tiny nonzero coefficient requires a different solver.
+Rebuild the network when changing a cost parameter.
 
 Each series starts from scratch and includes all samples, including the
 first. Further scenarios reuse the network only when their three parameter
@@ -163,6 +173,10 @@ timer covers compilation, solving, independent feasibility checks and
 objective evaluation. Total time excludes imports, CSV export and the
 additional audit. Use `--fresh` to rebuild for each scenario. The JSON
 records all per-scenario times and the median total across series.
+For a single scenario or a fresh run, the importer releases the source
+graph after recording every original flow, cost and decision expression.
+Source replay still uses those expressions. When reusing a model across
+scenarios it retains the loader for subsequent budget changes.
 For large asset graphs, use `--defer-gc` to postpone Python's cyclic
 garbage collection until the end of each series. This can increase peak
 memory, especially with `--fresh`. The flag affects the local benchmark

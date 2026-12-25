@@ -26,6 +26,9 @@
   and distinguish fresh solves from updates. Preserve each source variable's
   shape and bounds, including unused components. Check source domains without
   projecting the returned values before replay.
+  In the GMPA importer, accept a disabled sum of squares only after checking
+  that its source coefficient is exactly zero. Preserve its decision domain.
+  Rebuild the network when cost parameters change.
 
 ## Model conventions
 

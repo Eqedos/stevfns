@@ -10,12 +10,13 @@ from importlib.util import find_spec
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import cvxpy as cp
 import numpy as np
 import pandas as pd
-from adapter import Asset, Case, Endpoint, Expressions
+from adapter import Asset, Case, Endpoint, Expressions, load_case
 from benchmark import TimedHighs, defer_collection, highs_packages, measure, reference_targets
 from samples import (
     TABLES,
@@ -149,6 +150,102 @@ def check_piecewise_costs() -> None:
         network, _ = case.network()
         with np.testing.assert_raises(st.UnsupportedModelError):
             network.optimize(backend=st.ScreenedHighsBackend())
+
+
+def check_disabled_square_cost() -> None:
+    flow = cp.Variable(3, nonneg=True)
+    reserve = cp.Variable(2, bounds=[-4, -1])
+    rate = cp.Parameter(nonneg=True, value=0.0)
+    charge = rate * cp.sum(cp.power(flow, 2))
+    cost = 2 * cp.max(flow) + 3 * cp.sum(flow) + charge + cp.sum(cp.square(reserve)) * 0
+    demand = [1.0, 3.0, 2.0]
+    case = Case(
+        [
+            Asset("heater", cost, [Endpoint("heat", i, True, flow[i]) for i in range(3)]),
+            Asset("load", 0, [Endpoint("heat", i, False, v) for i, v in enumerate(demand)]),
+        ],
+        {("heat", i): False for i in range(3)},
+        lambda name: None,
+    )
+    network, decisions = case.network()
+    assert len(decisions) == 2
+    for backend in [st.SciPyBackend(), st.CVXPYBackend()]:
+        result = network.optimize(backend=backend)
+        assert math.isclose(result.objective, 24.0, rel_tol=0, abs_tol=1e-6)
+        assert max(case.audit(result, decisions)) < 1e-6
+        assert reserve.value.shape == (2,)
+        assert np.all((reserve.value >= -4.000001) & (reserve.value <= -0.999999))
+
+    for value in (1e-15, 0.2):
+        rate.value = value
+        with np.testing.assert_raises_regex(st.UnsupportedModelError, "quadratic"):
+            case.network()
+    tiny = np.finfo(np.longdouble).tiny
+    if float(tiny) == 0:
+        # Some platforms keep extra precision in a CVXPY parameter.
+        rate.value = tiny
+        if rate.value != 0:
+            with np.testing.assert_raises_regex(st.UnsupportedModelError, "quadratic"):
+                case.network()
+            with np.testing.assert_raises_regex(st.UnsupportedModelError, "peak"):
+                Expressions("unsupported", {}).cost(rate * cp.max(flow))
+    for expr in (
+        -1 * cp.sum(cp.square(flow)),
+        0 * cp.sum(cp.power(reserve, 0.5)),
+        0 * cp.sum(cp.square(cp.log(reserve))),
+        0 * cp.sum(cp.square(cp.Variable(2, integer=True))),
+    ):
+        with np.testing.assert_raises(st.UnsupportedModelError):
+            Expressions("unsupported", {}).cost(expr)
+    with np.testing.assert_raises(ValueError):
+        Expressions("missing", {}).cost(cp.Parameter() * cp.sum(cp.square(flow)))
+
+
+def check_peak_charges() -> None:
+    # The peak of a signed flow can be negative. Preserve its actual value
+    # and support both parameter times peak and peak times constant.
+    power = cp.Variable(3, name="power")
+    charge = cp.Parameter(nonneg=True, value=3.0)
+    cost = charge * cp.max(power) + cp.max(-power) * 2 + 0.5 * cp.sum(power)
+    demand = np.array([-3.0, -1.0, -5.0])
+    reference = cp.Problem(cp.Minimize(cost), [power == demand])
+    expected = reference.solve(solver=cp.SCIPY)
+    assert reference.status == cp.OPTIMAL
+    flows = [Endpoint("EL", t, True, power[t]) for t in range(3)]
+    loads = [Endpoint("EL", t, False, q) for t, q in enumerate(demand)]
+    case = Case(
+        [Asset("converter", cost, flows), Asset("load", 0, loads)],
+        {("EL", t): False for t in range(3)},
+        lambda name: None,
+    )
+    network, decisions = case.network()
+    assert len(decisions) == 1
+    backends = [st.SciPyBackend(), st.CVXPYBackend()]
+    if find_spec("highspy"):
+        backends.extend([TimedHighs(), st.ScreenedHighsBackend(min_columns=0)])
+    for backend in backends:
+        result = network.optimize(backend=backend)
+        assert math.isclose(result.objective, expected, rel_tol=0, abs_tol=1e-6)
+        assert len(result.model.variables) == 5
+        assert max(case.audit(result, decisions)) < 1e-6
+        np.testing.assert_allclose(power.value, demand, atol=1e-6)
+
+    for expr in (
+        -cp.max(power),
+        -2 * cp.max(power),
+        cp.max(power) * cp.Parameter(value=-1.0),
+        cp.max(power) * power[0],
+        cp.max(cp.Variable((2, 3)), axis=0),
+        cp.max(power, keepdims=True),
+        cp.max(cp.Variable((2, 3))),
+    ):
+        with np.testing.assert_raises(st.UnsupportedModelError):
+            Expressions("unsupported", {}).cost(expr)
+    with np.testing.assert_raises(ValueError):
+        Expressions("missing", {}).cost(cp.Parameter() * cp.max(power))
+    single = Expressions("bare", {})
+    single.cost(cp.max(power))
+    assert len(single.limits) == 3
 
 
 def check_partially_used_decisions() -> None:
@@ -285,9 +382,88 @@ def check_logging(folder: Path) -> None:
         highs_options(path, output)
 
 
+def check_single_scenario(root: Path) -> None:
+    """Releasing the input graph must retain the original expressions and domains."""
+    folder = root / "data/case_study/budget"
+    folder.mkdir(parents=True)
+    rows = "Asset_Number,Asset_Class,Location_1,Location_2\n0,CO2_Budget,0,0\n1,plant,0,0\n"
+    (folder / "Network_Structure.csv").write_text(rows)
+    for name in ("2", "3"):
+        path = folder / name
+        path.mkdir()
+        for table in TABLES:
+            (path / table).write_text("value\n0\n")
+        params = pd.read_csv(folder / "Network_Structure.csv").assign(Asset_Type=0)
+        params.to_csv(path / "Asset_Parameters.csv", index=False)
+
+    seen = []
+
+    class Budget:
+        asset_name = "CO2_Budget"
+        cost = 0.0
+
+        def build(self):
+            self.amount = cp.Parameter()
+            for hour in (0, 1):
+                self.network.extract_node(0, "CO2", hour).attach_input_edge(self)
+
+        def extract_flow(self):
+            return self.amount
+
+        def update(self, index):
+            self.amount.value = float(self.network.scenario_name)
+
+    class Plant:
+        asset_name = "plant"
+
+        def build(self):
+            self.flow = cp.Variable(nonneg=True)
+            self.cost = -self.flow
+            for hour in (0, 1):
+                self.network.extract_node(0, "CO2", hour).attach_output_edge(self)
+
+        def update(self, index):
+            pass
+
+    class Network:
+        def __init__(self):
+            self.assets = []
+            self.system_structure_properties = {}
+            seen.append(self)
+
+        def generate_asset(self, row):
+            asset = Budget() if row.Asset_Number == 0 else Plant()
+            asset.network = self
+            self.assets.append(asset)
+
+        def update(self, location, selection, system):
+            assert selection.empty
+
+    source = SimpleNamespace(Network_STEVFNs=Network)
+    for reusable in (False, True):
+        with patch("adapter.source_network", return_value=source):
+            case = load_case(root, "budget", "2", reusable=reusable)
+        assert bool(seen[-1].assets) is reusable
+        assert bool(seen[-1].nodes) is reusable
+        assert seen[-1].system_structure_properties["simulated_timesteps"] == 2
+        net, decisions = case.network()
+        result = net.optimize(backend=st.SciPyBackend())
+        assert math.isclose(result.objective, -2.0)
+        assert max(case.audit(result, decisions)) < 1e-6
+        if reusable:
+            case.select("3")
+            result = net.optimize(backend=st.SciPyBackend())
+            assert math.isclose(result.objective, -3.0)
+            assert max(case.audit(result, decisions)) < 1e-6
+        else:
+            with np.testing.assert_raises_regex(ValueError, "single-scenario"):
+                case.select("3")
+
+
 def check_series() -> None:
-    def load(repository, case, scenario, *, timesteps):
+    def load(repository, case, scenario, *, timesteps, reusable):
         assert timesteps == 1200
+        assert reusable is (not fresh)
         sample = fixture()
         sample.select(scenario)
         return sample
@@ -391,9 +567,12 @@ def run() -> None:
         check_custom_case(Path(folder))
         check_logging(Path(folder))
         check_export(Path(folder))
+        check_single_scenario(Path(folder))
     check_distributions()
     check_decision_domains()
     check_piecewise_costs()
+    check_peak_charges()
+    check_disabled_square_cost()
     check_partially_used_decisions()
     check_collection()
     check_series()

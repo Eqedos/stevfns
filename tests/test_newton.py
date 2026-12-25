@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from scipy.sparse import csr_matrix
 
-from stevfns.backends._interior import estimate
+from stevfns.backends._interior import _continue_estimate, _Direction, _Step, estimate
 from stevfns.backends._newton import NewtonSystem
 
 FACTORIZATIONS = [
@@ -101,6 +101,93 @@ def test_interior_estimate_separates_active_and_unused_capacity():
     assert hint is not None
     assert hint.variables[0] > hint.variables[1]
     assert hint.slacks[0] < hint.slacks[1]
+
+
+def test_extension_uses_block_minima_and_respects_the_hard_limit():
+    # A single poor iteration does not erase recent progress. If the next
+    # block fails to improve, stop even if the most recent step looks good.
+    history = [4.0] * 128 + [1.0] * 31 + [10.0]
+    assert _continue_estimate(history)
+    assert not _continue_estimate(history + [0.9] * 32)
+    assert not _continue_estimate([2.0] * 288 + [0.1] * 32)
+    plateau = [1.0] * 160
+    assert _continue_estimate(plateau, 96)
+    assert not _continue_estimate(plateau, 95)
+    assert not _continue_estimate(plateau * 2, 300)
+
+
+@pytest.mark.parametrize("decay", [0.0, 0.035])
+def test_only_a_progressing_estimate_gets_extra_steps(monkeypatch, decay):
+    # On this zero LP the residual is controlled by z and s. Shrink both
+    # slowly enough that the first usable estimate is beyond 160 iterations.
+    calls = 0
+
+    def slow_step(self, gap, count):
+        nonlocal calls
+        calls += 1
+        zero = np.zeros(1)
+        return _Direction(zero, zero, -decay * self.z, -decay * self.s, 1.0, 1.0)
+
+    monkeypatch.setattr(_Step, "correct", slow_step)
+    mask = np.zeros(1, bool)
+    hint = estimate(csr_matrix((1, 1)), np.zeros(1), np.zeros(1), mask, mask)
+    if decay:
+        assert hint is not None
+        assert 160 <= hint.iterations < 320
+    else:
+        assert hint is None
+        assert calls < 160
+
+
+@pytest.mark.parametrize("factorization", ["superlu", "pardiso"])
+def test_refine_only_when_the_gap_understates_the_error(monkeypatch, factorization):
+    # Isolate the estimator policy from the numerical library. A free
+    # variable and an equality multiplier are deliberately negative.
+    factors = []
+
+    class System:
+        size = 4
+
+        def __init__(self, *args):
+            pass
+
+        def factor(self, d, q, regularization, pivot=0.0):
+            factors.append((d + regularization, q + regularization))
+
+        def solve(self, *args):
+            return np.zeros(2), np.zeros(2)
+
+    def stalled_step(self, gap, count):
+        if len(factors) == 2:
+            # Small complementarity, but the feasibility residual still
+            # keeps the merit well above the desired accuracy.
+            return _Direction(
+                np.array([3.4, -80.0]) / 0.995,
+                np.array([1.4, -160.0]) / 0.995,
+                np.array([1e-4 - 0.6, 0.0]) / 0.995,
+                np.array([1e-4 - 0.6, 0.0]) / 0.995,
+                1.0,
+                1.0,
+            )
+        return _Direction(*(np.zeros(2) for _ in range(4)), 1.0, 1.0)
+
+    monkeypatch.setattr("stevfns.backends._interior.NewtonSystem", System)
+    monkeypatch.setattr(_Step, "correct", stalled_step)
+    mask = np.array([False, True])
+    hint = estimate(csr_matrix((2, 2)), np.zeros(2), np.zeros(2), mask, mask, factorization)
+    assert hint is not None
+    assert hint.iterations == 1
+    d, q = factors[2]
+    # Subtract initialization, the first step and the step at the best point.
+    extra_steps = len(factors) - 3
+    if factorization == "pardiso":
+        np.testing.assert_allclose(d, [1e-4 / 4 + 1e-9, 1e-9 / 8], rtol=1e-10, atol=0)
+        np.testing.assert_allclose(q, [1e-4 / 2 + 1e-9, 1e-9 / 16], rtol=1e-10, atol=0)
+        assert extra_steps == 64
+    else:
+        np.testing.assert_allclose(d, [1e-4 / 4 + 1e-9, 1e-9], rtol=1e-10, atol=0)
+        np.testing.assert_allclose(q, [1e-4 / 2 + 1e-9, 1e-9], rtol=1e-10, atol=0)
+        assert extra_steps == 6
 
 
 def test_pardiso_import_is_optional_and_local_to_its_factorization():

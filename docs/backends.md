@@ -121,6 +121,15 @@ unscaled LP. On failure it solves the unrestricted LP with HiGHS.
 Piecewise rules also get a check against the original objective and
 constraints. The native primal and dual feasibility tolerances are 1e-9.
 
+Some large models need more than 160 interior iterations to identify a
+useful restriction. At that point the estimator can continue in blocks of
+32 iterations, up to 320 in total, while the best error in each block
+falls by at least half. The PARDISO path also allows a bounded recovery
+period after changing regularization. Only the candidate search changes.
+The acceptance checks stay the same. The full decision vector is restored.
+When several plans have the same optimal cost, their individual dispatch,
+investment decisions and shadow prices can differ.
+
 Reuse the backend for cost and right-hand side changes. Inspect
 `backend.last_run.method` after a nonconstant solve to see whether screening
 succeeded (`screened`), the full LP ran directly (`direct`), a screen
@@ -148,7 +157,13 @@ Compare several settings on the target machine. The library leaves global
 thread settings alone.
 
 PARDISO reuses the sparse analysis across iterations and rescales the
-system before each numerical factorization. The more accurate estimate
+system before each numerical factorization. The estimator checks how much
+primal and dual residuals each contribute to the objective gap. When those
+contributions are large relative to a small complementarity gap, it reduces
+the diagonal regularization on large decisions and prices. The estimator
+allows up to 64 steps without improvement during this refinement within
+the same overall iteration limit. In the last restricted primal trial,
+HiGHS can reconsider which inequalities bind. The resulting estimate
 can supply candidate prices. They must pass all four checks above and
 have dual infeasibility at most 1e-9. HiGHS still solves for the decisions.
 When prices pass immediately, the first compatible parameter update
