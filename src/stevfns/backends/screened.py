@@ -412,7 +412,7 @@ class _Trials:
             # Clamping components independently could break a stock balance.
             over = movement > amount
             if over.any():
-                step = (amount[over] / movement[over]).min()
+                step = np.min(amount[over] / movement[over])
                 movement = movement * np.nextafter(step, 0.0)
                 if np.any(movement > amount):
                     return None
