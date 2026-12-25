@@ -69,6 +69,9 @@
   Preserve the original estimate and prices when refining feasibility.
   Check a joint prediction with its own prices. Retry the original point
   and prices if the refined proposals fail certification.
+  A change of units is local to the estimate. Restore standard-form
+  decisions before correction and certify in the original LP units.
+  Retain the first estimate for restricted economic trials.
   To trim excess after correction, hold all nonzero-cost decisions fixed
   and move only toward zero along feasible, unbounded directions. Keep
   the certified plan unless its replacement passes the same checks.

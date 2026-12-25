@@ -225,6 +225,20 @@ is true. The fields `correction_rows` and `primal_columns` count the rows
 and decisions in the last successful correction. The initial interior
 estimate and final checks still use the complete problem.
 
+If a joint prediction was available and every attempted correction
+failed, PARDISO can make one more estimate. Small decisions coupled to
+large coefficients can be sensitive to the units used during estimation.
+The retry multiplies every standard-form right-hand side by 16, including
+finite bound ranges. This scales the decisions and the objective together.
+Prices keep their units. The backend divides the proposed decisions by 16
+before correction and checks the original LP at unchanged tolerances.
+If that fails, restricted economic trials still use the first estimate.
+
+`backend.last_run.rescale_attempted` records this extra attempt.
+`estimate_s` includes both estimates. The iteration number and system
+size describe the first estimate. A successful first correction skips
+the second estimate entirely.
+
 ### Unused capacity with zero cost
 
 If installing capacity costs nothing and there is no upper limit, an
