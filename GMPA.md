@@ -4,20 +4,20 @@ This walkthrough solves the four-country `2C` sample on a CPU, exports
 decisions and prices, and shows how to check the answer against the original
 GMPA model. You can also point the runner at a case you already have.
 
-For the faster four-thread configuration, follow [step 1](#1-set-up-two-folders)
-and [the PARDISO instructions](#optional-faster-cpu-solve). For timings and
-memory use, see [CPU benchmarks and charts](docs/gmpa/benchmarks.md).
+For the four-thread configuration used in the [benchmarks](docs/gmpa/benchmarks.md),
+follow [step 1](#1-set-up-two-folders) and then [run with PARDISO](#optional-faster-cpu-solve).
+Use the full walkthrough to compare a case with an independent GMPA solve.
 
 ## 1. Set up two folders
 
 Use Git and [uv](https://docs.astral.sh/uv/). Run these commands in a new
 working directory. They work in Bash and PowerShell. The solver is on
-`main`. These commands pin both projects to the revisions used for the
-four-country benchmarks. Each project keeps its own Python environment.
+`main`. These commands select the published solver and the same GMPA
+inputs used in the benchmarks. Each project keeps its own Python environment.
 
 ```sh
 git clone --branch main --single-branch https://github.com/Eqedos/stevfns.git stevfns
-git -C stevfns switch --detach b54046a8010d44ae6b6a7017750808173951fc76
+git -C stevfns switch --detach dae77abc446bb59ced6c915761dccc4c60c2a93c
 git clone --branch dev/params-test --single-branch https://github.com/MOYA-Analytics/stevfns-gmpa.git stevfns-gmpa
 git -C stevfns-gmpa switch --detach f5926e3d42dfdc27a16be18843a64b7f809ee11e
 cd stevfns
@@ -40,12 +40,19 @@ PyMetis or a C++ compiler.
 From the `stevfns` folder, run this command once.
 
 ```sh
-uv run --locked --extra screened python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_collab_4 2C --timesteps 600 --backend screened --defer-gc --repeat 1 --output benchmark-results/gmpa/four.json --export benchmark-results/gmpa/four-tables
+uv run --locked --extra screened python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_collab_4 2C --timesteps 600 --backend screened --stream --defer-gc --repeat 1 --output benchmark-results/gmpa/four.json --export benchmark-results/gmpa/four-tables
 ```
 
 This sample has 187 assets in Singapore, Indonesia, Thailand and Vietnam.
 The number printed after `2C` is the objective in billion USD. The runner
 checks the original asset balances and cost before exporting the solution.
+
+Both compilation routes produce one STEVFNs linear program. The standard
+route builds a `Network` in memory. The `--stream` option assembles the
+same equations one asset at a time to save memory. The solver optimizes
+the complete network and all sampled hours together. The exporter uses
+the same solution to rebuild asset labels as it writes each file.
+Omit `--export` to time a solve without writing the tables.
 
 Open `benchmark-results/gmpa/four-tables/1/1/`. The two numbers select
 the first run and its first scenario.
@@ -55,7 +62,7 @@ the first run and its first scenario.
 | `costs.csv` | Sum `weighted_cost` to reproduce the objective. |
 | `flows.csv` | Group by `resource` and `resource_time` for arrivals and withdrawals. The process time is zero because each asset holds its whole trajectory. |
 | `balances.csv` | Check `net_inflow`, `curtailment` and `dual` at each resource and time. The dual is for withdrawals minus supplies. |
-| `states.csv` | Inspect dispatch, investment and stock by asset and indexed state name. The importer also adds peak variables. |
+| `states.csv` | Inspect dispatch, investment and stock by asset and indexed state name. The importer also adds upper bounds on peak use. |
 
 The JSON report is at `benchmark-results/gmpa/four.json`. Open
 `runs[0][0]` for the scenario. Check `source_violation` and
@@ -66,6 +73,23 @@ the returned decisions. To compare with an independent optimum, run step 3.
 Use a **new JSON name and export directory** on each run. Omit `--export`
 for timings alone. All generated files under `benchmark-results/` are
 ignored by Git.
+
+### Read investments and operating values
+
+In `states.csv`, group by asset before interpreting the indexed state name.
+In the supplied stock assets, `new_capacity` gives additions by investment
+period and `carryover` gives capacity carried forward. The importer can add
+a `peak[...]` state to represent a limit. It can be higher than actual use
+when spare capacity is free. To report realized peaks, take the maximum of
+the relevant operating series over the asset’s period using the same
+units and direction. Distinguish a shipment from its arrival when there
+is a transport delay.
+
+The solver checks optimal cost and feasibility. It may return a different
+optimal schedule or a different set of prices. If particular investments,
+hourly trades or prices affect your conclusion, compare those values as
+well as the total cost. The [decision comparison](docs/gmpa/benchmarks.md#does-the-answer-change)
+shows the differences measured on the supplied four-country case.
 
 ### Read an electricity price
 
@@ -111,7 +135,7 @@ cd ../stevfns-gmpa
 uv sync --locked
 uv run --locked python ../stevfns/experiments/gmpa/reference.py sample_collab_4 2C --timesteps 600 --tight-primal --tight-dual --output ../stevfns/benchmark-results/gmpa/four-original.json
 cd ../stevfns
-uv run --locked --extra screened python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_collab_4 2C --timesteps 600 --backend screened --defer-gc --repeat 1 --reference benchmark-results/gmpa/four-original.json --output benchmark-results/gmpa/four-checked.json
+uv run --locked --extra screened python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_collab_4 2C --timesteps 600 --backend screened --stream --defer-gc --repeat 1 --reference benchmark-results/gmpa/four-original.json --output benchmark-results/gmpa/four-checked.json
 ```
 
 Compare `objective` and `reference` in the checked report. The run stops
@@ -152,20 +176,27 @@ includes the independent replay of costs, bounds and resource balances
 using the original GMPA expressions.
 
 ```sh
-uv run --locked --extra pardiso python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_collab_4 2C --timesteps 600 --backend screened --factorization pardiso --defer-gc --repeat 1 --output benchmark-results/gmpa/four-parallel.json
+uv run --locked --extra pardiso python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_collab_4 2C --timesteps 600 --backend screened --factorization pardiso --stream --defer-gc --repeat 1 --output benchmark-results/gmpa/four-parallel.json
 ```
 
 For a separate comparison with the independent optimum from step 3,
 append `--reference benchmark-results/gmpa/four-original.json` and use
 a new output filename. Compare `total_s` with the checked run above.
 Run one benchmark at a time.
-If other work is keeping the CPU busy, try one or two MKL threads.
+The benchmark used four distinct CPU cores. If other work is keeping the CPU
+busy, try one or two MKL threads.
 If you need the output tables,
 add `--export benchmark-results/gmpa/four-parallel-tables`. The JSON records
-the selected factorization and thread settings. `screening.certified_estimate_prices`
-means the proposed prices passed all checks against the original LP.
-HiGHS still solves for the decisions. Close the terminal to clear the
-thread settings.
+the selected factorization and thread settings. Close the terminal to clear
+these settings.
+
+Look at `runs[0][0].screening` in the report. A close estimate can let
+HiGHS repair a small number of balances. The solver then checks the
+entire plan and prices against the original costs and constraints.
+The [benchmark notes](docs/gmpa/benchmarks.md#where-the-speedup-comes-from)
+explain why this can save time and when a larger solve is needed. The
+[600-step comparison](docs/gmpa/benchmarks.md#release-check-at-600-steps)
+shows the effect of the extra estimate on a difficult case.
 
 ## 4. Change the case or horizon
 
@@ -186,6 +217,8 @@ thread settings.
 - **Indonesia with two budgets** — Run the following from `stevfns`.
   The second scenario reuses the model for a budget change. Add
   `--fresh` for separate builds or when technology inputs differ.
+  For several independent streamed solves, add both `--fresh` and
+  `--stream`. Leave both off to reuse the model for a budget update.
 
 ```sh
 uv run --locked --extra screened python experiments/gmpa/benchmark.py ../stevfns-gmpa sample_autarky 2C 2.5C --timesteps 600 --backend screened --defer-gc --repeat 1 --output benchmark-results/gmpa/indonesia.json --export benchmark-results/gmpa/indonesia-tables
@@ -247,6 +280,11 @@ Integer investment choices and general nonlinear rules are outside this
 solver's scope. Keep those decisions in the original model unless your
 team has validated a continuous formulation for the case.
 
+Use `--stream` for fresh screened solves with affine rules, including
+peak charges handled by the importer. Omit it for updates or piecewise
+rules that need extra solver variables. The [importer notes](experiments/gmpa/README.md#lower-memory-use-for-fresh-lps)
+cover these choices.
+
 The importer reads expressions from the asset definitions. A new
 expression can need a translation rule even if its mathematics is linear.
 An unsupported expression stops translation. The full LP fallback applies
@@ -256,15 +294,30 @@ the original on a small, representative horizon first.
 
 | `screening.method` | Meaning |
 | --- | --- |
-| `screened` | A smaller solve passed the full LP checks. `certificate` records the four errors. |
+| `screened` | A correction or a restricted solve passed the full LP checks. `certificate` records the four errors. |
 | `direct` | HiGHS solved the full problem immediately, common on small cases. |
 | `fallback` | The estimate or its checks failed, so HiGHS solved the full problem. |
 | `updated` | HiGHS reoptimized the existing LP after a change. |
+
+For a successful screen, check these fields in the same object.
+
+| Field | What it tells you |
+| --- | --- |
+| `rescale_attempted` | A correction stalled close to an optimum. PARDISO tried the estimate once more in different units. The solver restored the original units before checking the solution. |
+| `corrected_estimate` | HiGHS adjusted a proposed plan and the result passed all checks. |
+| `correction_rows` | Rows in the last successful correction. The original LP size is in `runs[0][0].rows`. |
+| `refined_estimate` | A further numerical step improved the plan used for correction. |
+| `refined_prices` | That step also updated the proposed prices. |
+| `trimmed_columns` | Number of changes above 1e-7 from removing excess in zero-cost decisions after the correction. |
+| `certified_estimate_prices` | The proposed prices passed the full checks with the returned decisions. |
 
 Compare `total_s` across fresh runs and compare budget updates separately.
 It covers loading, translation, solving and evaluating the result. It
 excludes imports, source replay and CSV export. Use `series_wall_s` for
 the whole measured series including replay, export and deferred garbage
-collection. If memory is tight, omit `--defer-gc`. To time direct HiGHS
-on the translated model, replace `--backend screened` with
+collection. In streamed mode, sparse compilation is in `translate_s`.
+Use `optimize_s` to see how long the numerical work and checks took.
+The narrower `highs_s` field omits the interior estimate and the external
+checks. If memory is tight, omit `--defer-gc`. For direct HiGHS, remove
+`--stream` and `--factorization pardiso`, replace `--backend screened` with
 `--backend highs --presolve off` and choose new output names.
