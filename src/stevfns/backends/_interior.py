@@ -182,7 +182,16 @@ def estimate(
         rd, rp = c + at @ w - z, b - a @ x - s
         gap = float(x @ z + w @ s)
         error = max(float(abs(rd).max()), float(abs(rp).max()))
-        merit = max(gap, abs(float(c @ x + b @ w)), error * 100)
+        objective_gap = abs(float(c @ x + b @ w))
+        if factorization == "pardiso" and gap < 1e-4:
+            # A scaled residual can stall near machine precision on a
+            # large flow while complementarity keeps improving. Price
+            # each component in objective units without cancellation.
+            # Keep the maximum residual too, even at zero prices.
+            impact = float(abs(x * rd).sum() + abs(w * rp).sum())
+            merit = max(gap, objective_gap, impact, error)
+        else:
+            merit = max(gap, objective_gap, 100 * error)
         if not np.isfinite(merit) or gap <= 0:
             break
         if merit < min(score, 0.1):

@@ -243,6 +243,61 @@ def test_refine_a_small_gap_before_signed_residuals_grow(monkeypatch):
     assert refined == [False, False, True]
 
 
+def test_late_estimate_uses_absolute_cost_impact_and_keeps_zero_price_errors(monkeypatch):
+    # Free decisions with cancelling cost contributions can make both
+    # signed gaps small. Another residual has no effect on the objective.
+    calls = 0
+
+    class System:
+        size = 8
+
+        def __init__(self, *args):
+            pass
+
+        def factor(self, *args, **kwargs):
+            pass
+
+        def solve(self, *args):
+            return np.zeros(4), np.zeros(4)
+
+    def near(self, gap, count):
+        nonlocal calls
+        # At step 1 the hidden absolute cost is 2e-6. Improving this
+        # to zero is worth a larger residual of 2e-8 on the last row.
+        # At step 3 that residual rises again, now to 3e-8.
+        moves = [(100, 1e-8, 1e-9), (-100, 1e-8, 1e-9), (0, 1e-8, 5e-10)]
+        if calls == len(moves):
+            raise RuntimeError("Stop after checking three candidates")
+        dx, dx_last, target = moves[calls]
+        calls += 1
+        return _Direction(
+            np.array([0.0, dx, -dx, dx_last]) / 0.995,
+            np.zeros(4),
+            np.array([target - self.z[0], 0, 0, 0]) / 0.995,
+            np.zeros(4),
+            1.0,
+            1.0,
+        )
+
+    monkeypatch.setattr("stevfns.backends._interior.NewtonSystem", System)
+    monkeypatch.setattr(
+        "stevfns.backends._interior._equilibrate",
+        lambda a, b, c: (a, b, c, np.ones(4), np.ones(4)),
+    )
+    monkeypatch.setattr(_Step, "correct", near)
+    hint = estimate(
+        csr_matrix(np.diag([0.0, 0.0, 0.0, 1.0])),
+        np.zeros(4),
+        np.array([0.0, 1e-8, 1e-8, 0.0]),
+        np.array([False, True, True, True]),
+        np.ones(4, dtype=bool),
+        "pardiso",
+    )
+    assert hint is not None
+    assert hint.iterations == 2
+    np.testing.assert_allclose(hint.point, [0.6, 0, 0, 2e-8], atol=1e-14)
+
+
 def test_refinement_limits_scaling_but_solves_the_same_newton_equations():
     pytest.importorskip("pydiso")
     a = csr_matrix([[1.0, -2.0], [3.0, 0.0]])

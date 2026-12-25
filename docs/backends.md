@@ -164,8 +164,12 @@ primal and dual residuals each contribute to the objective gap. When those
 contributions are large relative to a small complementarity gap, or the
 gap falls below 0.1 while accuracy is still poor, it reduces the diagonal
 regularization on large decisions and prices, caps the scaling of small
-diagonals and refines the linear solves. The estimator
-allows up to 64 steps without improvement during this refinement within
+diagonals and refines the linear solves. Near convergence it ranks
+estimates by the largest residual, both gaps and the sum of absolute
+residual contributions to cost. This lets it recognize a better plan
+when a large flow has reached its rounding limit. The final certificate
+always uses the original unscaled LP. The estimator allows up to 64
+steps without improvement during this refinement within
 the same overall iteration limit. In the last restricted primal trial,
 HiGHS can reconsider which inequalities bind. The resulting estimate
 can supply candidate prices. They must pass all four checks above and
