@@ -56,6 +56,26 @@ def test_screen_and_update_preserve_rows_bounds_prices_and_constants():
     assert backend.last_run.method == "screened"
 
 
+def test_one_shot_assembly_cannot_reuse_a_models_basis_or_prepare_an_update():
+    demand = [5]
+    network = dispatch(demand)
+    backend = st.ScreenedHighsBackend(min_columns=0)
+    first = network.optimize(backend=backend)
+    assert backend._session.h.getBasis().valid
+    lp = assemble(first.model)
+    prices = np.array(first.solution.duals)
+    hint = Estimate(np.ones(3), np.ones(len(prices)), 1, 3, prices)
+    with patch("stevfns.backends.screened.estimate", return_value=hint):
+        single = backend._solve_once(lp)
+    assert single.values == pytest.approx(first.solution.values)
+    assert single.duals == pytest.approx(first.solution.duals)
+    assert backend.last_run.certified_estimate_prices
+    assert backend._session is backend._deferred is None
+    demand[0] = 2
+    assert network.optimize(backend=backend).objective == pytest.approx(23)
+    assert backend.last_run.method == "screened"
+
+
 def test_original_certificate_includes_nonbasic_columns_and_free_stationarity():
     network = dispatch([5])
     result = network.optimize(backend=st.HighsBackend())

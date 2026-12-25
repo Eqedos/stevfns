@@ -15,7 +15,7 @@ from ._interior import Estimate, estimate
 from ._linear import LinearProgram
 from ._newton import Factorization, Indices, Mask, Vector
 from ._piecewise import linearize, project
-from .highs import HighsBackend, _Session
+from .highs import HighsBackend, _LinearSession, _Session
 
 if TYPE_CHECKING:
     from scipy.sparse import csr_matrix
@@ -153,7 +153,7 @@ def _largest_component(a: csr_matrix) -> int:
 class _Trials:
     """Disposable restrictions. An unsuccessful trial says nothing about the full LP."""
 
-    def __init__(self, session: _Session, options: dict[str, Any]) -> None:
+    def __init__(self, session: _LinearSession, options: dict[str, Any]) -> None:
         self.original = session.h
         self.hs = session._hs
         self.options = options
@@ -460,7 +460,17 @@ class ScreenedHighsBackend(HighsBackend):
             and (self._min_columns == 0 or _largest_component(lp.matrix) >= self._min_columns)
         )
 
-    def _solve_session(self, session: _Session, reused: bool) -> Solution:
+    def _solve_once(self, lp: LinearProgram) -> Solution:
+        """Solve a preassembled LP without a model layout or reusable basis."""
+        with self._lock:
+            self._session = None
+            self._lifted_for = None
+            try:
+                return self._solve_session(_LinearSession(lp, self._options), False)
+            finally:
+                self._deferred = None
+
+    def _solve_session(self, session: _LinearSession, reused: bool) -> Solution:
         hint = None
         attempt = None
         timing = 0.0
