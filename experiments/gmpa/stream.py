@@ -97,10 +97,14 @@ class _AssetRows:
         self.cost: dict[int, float] = {}
         self.constant = _accumulate(expression(cost), 1.0, self.cost, self.column)
         self.limits = []
-        for limit in rules.limits:
-            coeff: dict[int, float] = {}
-            rhs = -_accumulate(expression(limit), 1.0, coeff, self.column)
-            self.limits.append((coeff, rhs))
+        for values, bound in rules.envelopes:
+            # Each peak introduces one private bound. Visit its column
+            # after the first component, as in the rule value - bound.
+            for value in values:
+                coeff: dict[int, float] = {}
+                rhs = -_accumulate(expression(value), 1.0, coeff, self.column)
+                coeff[self.column(bound)] = -1.0
+                self.limits.append((coeff, rhs))
 
         self.flows: dict[tuple[str, int], tuple[dict[int, float], list[float]]] = {}
         # A process visits inputs first. Merge opposite directions at one

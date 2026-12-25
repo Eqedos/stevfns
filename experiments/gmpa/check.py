@@ -347,6 +347,10 @@ def check_peak_charges() -> None:
         {("EL", t): False for t in range(3)},
         lambda name: None,
     )
+    compare_assembly(case)
+    case.assets[0].cost = cp.max(cp.hstack([2.0, power[0] - 1, power[2]]))
+    compare_assembly(case)
+    case.assets[0].cost = cost
     network, decisions = case.network()
     assert len(decisions) == 1
     backends = [st.SciPyBackend(), st.CVXPYBackend()]

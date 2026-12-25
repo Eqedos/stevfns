@@ -57,7 +57,7 @@ class Expressions:
         self.process = process
         self.decisions = decisions
         self.cache = {}
-        self.limits = []
+        self.envelopes = []
         self.peaks = 0
         self.components = 0
         self.names = {"peak"}  # Reserved for the dispatch envelope.
@@ -166,8 +166,13 @@ class Expressions:
             raise st.UnsupportedModelError("Expected a scalar peak over a vector")
         bound = st.State(f"peak[{self.peaks}]", lower=-math.inf)
         self.peaks += 1
-        self.limits.extend(value - bound for value in self.convert(peak.args[0]))
+        self.envelopes.append((self.convert(peak.args[0]), bound))
         return bound
+
+    @property
+    def limits(self) -> list[st.Expr]:
+        """Materialize scalar peak constraints only for the process compiler."""
+        return [v - bound for values, bound in self.envelopes for v in values]
 
     def _square_charge(self, term, rate):
         """Recognize only a sum of squares of an untransformed real decision."""
